@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FlowScript Studio — 可视化控制脚本编译器</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Studio Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" title="FlowScript Studio">
+          <span class="brand-mark">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/>
+              <path d="M7.5 12h4c2 0 2.5-6 5-6"/><path d="M11.5 12c2 0 2.5 6 5 6"/>
+            </svg>
+          </span>
+          <span class="brand-name">FlowScript</span>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <div class="flow-selector">
+          <select id="flowListSelect" class="select-compact" title="切换已保存流程"></select>
+          <input id="flowNameInput" class="flow-name-input" type="text" value="未命名流程" spellcheck="false" aria-label="流程名称" />
+        </div>
+
+        <div class="btn-group">
+          <button id="btnNewFlow" class="btn btn-ghost" title="新建空白流程">新建</button>
+          <button id="btnSaveFlow" class="btn btn-ghost" title="保存流程 (Ctrl+S)">保存</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="btn-group">
+          <button id="btnUndo" class="btn btn-icon" title="撤销 (Ctrl+Z)" disabled></button>
+          <button id="btnRedo" class="btn btn-icon" title="重做 (Ctrl+Y)" disabled></button>
+          <button id="btnAutoLayout" class="btn btn-ghost" title="自动整理节点布局">整理布局</button>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <div class="btn-group">
+          <button id="btnExportPy" class="btn btn-secondary" title="编译并导出独立 .py 脚本">导出 .py</button>
+          <button id="btnExportExe" class="btn btn-secondary" title="使用 PyInstaller 打包为独立 .exe">打包 .exe</button>
+        </div>
+
+        <button id="btnRunToggle" class="btn btn-run" title="运行当前流程 (F5) · 急停 (F10)">
+          <span id="runBtnIcon"></span>
+          <span id="runBtnText">运行 (F5)</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Workspace -->
+    <main class="workspace">
+      <!-- Left Palette -->
+      <aside class="sidebar-left">
+        <div class="palette-search-wrap">
+          <span class="search-icon" id="paletteSearchIcon"></span>
+          <input id="paletteSearch" class="search-input" type="text" placeholder="搜索节点（如 点击 / 找图 / 窗口）" autocomplete="off" />
+        </div>
+        <div id="paletteList" class="palette-list"></div>
+        <div class="palette-footer">
+          <span>拖拽或点击添加节点</span>
+          <span class="kbd-hint">急停 <kbd>F10</kbd></span>
+        </div>
+      </aside>
+
+      <!-- Center Node Canvas -->
+      <section class="canvas-stage" id="canvasStage" tabindex="0">
+        <div class="canvas-world" id="canvasWorld">
+          <svg class="edges-layer" id="edgesSvg">
+            <defs>
+              <filter id="wireGlow" x="-20%" y="-20%" width="140%" height="140%">
+                <feGaussianBlur stdDeviation="2.5" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            </defs>
+            <g id="edgesGroup"></g>
+            <path id="draftWire" class="wire-draft" d="" />
+          </svg>
+          <div class="nodes-layer" id="nodesLayer"></div>
+        </div>
+
+        <!-- Bottom-left Canvas Controls -->
+        <div class="canvas-hud-left">
+          <button id="btnZoomOut" class="hud-btn" title="缩小">−</button>
+          <span id="zoomLabel" class="zoom-label">100%</span>
+          <button id="btnZoomIn" class="hud-btn" title="放大">+</button>
+          <div class="hud-sep"></div>
+          <button id="btnFitView" class="hud-btn hud-btn-wide" title="适应画布内容">居中</button>
+        </div>
+
+        <!-- Bottom-right Status Pill -->
+        <div class="canvas-hud-right">
+          <span class="status-dot" id="runStatusDot"></span>
+          <span id="runStatusText">就绪 · 右键画布快速添加节点</span>
+        </div>
+
+        <!-- Right-click Quick Add Menu -->
+        <div id="contextMenu" class="context-menu hidden">
+          <div class="ctx-search-wrap">
+            <input id="ctxSearch" type="text" class="ctx-search" placeholder="输入关键词快速插入节点..." autocomplete="off" />
+          </div>
+          <div id="ctxList" class="ctx-list"></div>
+        </div>
+      </section>
+
+      <!-- Right Inspector / Code / Console -->
+      <aside class="sidebar-right">
+        <div class="panel-tabs" role="tablist">
+          <button class="panel-tab active" data-tab="inspector" role="tab">节点属性</button>
+          <button class="panel-tab" data-tab="code" role="tab">编译代码</button>
+          <button class="panel-tab" data-tab="console" role="tab">
+            运行日志
+            <span id="logBadge" class="tab-badge hidden">0</span>
+          </button>
+        </div>
+
+        <!-- Tab 1: Inspector -->
+        <div id="tab-inspector" class="tab-pane active">
+          <div id="inspectorBody" class="inspector-body"></div>
+        </div>
+
+        <!-- Tab 2: Compiled Python Code -->
+        <div id="tab-code" class="tab-pane">
+          <div class="code-toolbar">
+            <div class="compile-meta" id="compileMeta">等待编译</div>
+            <div class="code-actions">
+              <button id="btnCopyCode" class="btn btn-xs btn-ghost">复制</button>
+              <button id="btnOpenExports" class="btn btn-xs btn-ghost">导出目录</button>
+            </div>
+          </div>
+          <div id="compileWarnings" class="compile-warnings hidden"></div>
+          <pre class="code-viewer"><code id="compiledCodeEl"></code></pre>
+        </div>
+
+        <!-- Tab 3: Runtime Console + Live Variables -->
+        <div id="tab-console" class="tab-pane">
+          <div class="console-toolbar">
+            <span class="console-title">执行追踪（F10 全局急停）</span>
+            <button id="btnClearLogs" class="btn btn-xs btn-ghost">清空</button>
+          </div>
+          <div id="consoleList" class="console-list"></div>
+          <div class="vars-drawer">
+            <div class="vars-header">实时变量 (ctx)</div>
+            <div id="varsList" class="vars-list">
+              <div class="vars-empty">运行流程后显示变量状态</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- Window Picker Popover Dialog -->
+  <dialog id="windowDialog" class="studio-dialog">
+    <div class="dialog-header">
+      <h3>选择当前打开的 Windows 窗口</h3>
+      <button id="btnCloseWinDialog" class="btn btn-xs btn-ghost">关闭</button>
+    </div>
+    <div id="windowDialogList" class="dialog-list"></div>
+  </dialog>
+
+  <script src="/icons.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

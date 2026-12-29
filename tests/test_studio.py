@@ -1,0 +1,153 @@
+"""Automated end-to-end verification tests for FlowScript Studio compiler, runtime, and API."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app import app
+from core.compiler import compile_graph_to_python
+
+
+def test_compile_demo_flows() -> None:
+    for p in sorted((ROOT / "flows").glob("*.json")):
+        graph = json.loads(p.read_text(encoding="utf-8"))
+        res = compile_graph_to_python(graph)
+        assert res["ok"], f"{p.name} compile failed: {res}"
+        assert "def run_flow():" in res["code"]
+        print(f"[PASS] Compiled {p.name} ({res['mode']}, {res['node_count']} nodes)")
+
+
+def test_compile_and_execute_diamond_and_loop() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out_txt = str(Path(tmp) / "result.txt")
+        graph = {
+            "name": "test_diamond_loop",
+            "nodes": [
+                {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+                {"id": "v1", "type": "set_var", "label": "Init", "params": {"var_name": "total", "value_type": "number", "value": "0"}},
+                {"id": "lp", "type": "loop_count", "label": "Loop 3", "params": {"count": "3", "index_var": "i", "interval": 0}},
+                {"id": "add", "type": "set_var", "label": "Accum", "params": {"var_name": "total", "value_type": "expr", "value": "ctx['total'] + ctx['i']"}},
+                {"id": "cond", "type": "if_condition", "label": "Check 6", "params": {"left": "{{total}}", "operator": "==", "right": "6"}},
+                {"id": "t_var", "type": "set_var", "label": "TrueBranch", "params": {"var_name": "status", "value_type": "text", "value": "PASS_{{total}}"}},
+                {"id": "f_var", "type": "set_var", "label": "FalseBranch", "params": {"var_name": "status", "value_type": "text", "value": "FAIL"}},
+                {"id": "merge", "type": "file_rw", "label": "WriteOut", "params": {"mode": "write", "file_path": out_txt, "content": "{{status}}"}},
+            ],
+            "edges": [
+                {"id": "e1", "from": "s", "fromPort": "out", "to": "v1", "toPort": "in"},
+                {"id": "e2", "from": "v1", "fromPort": "out", "to": "lp", "toPort": "in"},
+                {"id": "e3", "from": "lp", "fromPort": "body", "to": "add", "toPort": "in"},
+                {"id": "e4", "from": "lp", "fromPort": "done", "to": "cond", "toPort": "in"},
+                {"id": "e5", "from": "cond", "fromPort": "true", "to": "t_var", "toPort": "in"},
+                {"id": "e6", "from": "cond", "fromPort": "false", "to": "f_var", "toPort": "in"},
+                {"id": "e7", "from": "t_var", "fromPort": "out", "to": "merge", "toPort": "in"},
+                {"id": "e8", "from": "f_var", "fromPort": "out", "to": "merge", "toPort": "in"},
+            ],
+        }
+        res = compile_graph_to_python(graph)
+        assert res["ok"], res
+        assert res["mode"] == "structured"
+        # Ensure merge node emitted only ONCE (diamond reconvergence worked!)
+        assert res["code"].count("# [WriteOut]") == 1, res["code"]
+
+        script = Path(tmp) / "compiled.py"
+        script.write_text(res["code"], encoding="utf-8")
+        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, proc.stderr
+        written = Path(out_txt).read_text(encoding="utf-8").strip()
+        assert written in ("PASS_6", "PASS_6.0"), f"Unexpected output: {written}"
+        print(f"[PASS] Structured compiled script executed cleanly -> {written}")
+
+
+def test_compile_and_execute_cyclic_state_machine() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out_txt = str(Path(tmp) / "cycle.txt")
+        graph = {
+            "name": "test_cycle",
+            "nodes": [
+                {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+                {"id": "init", "type": "set_var", "label": "Init", "params": {"var_name": "n", "value_type": "number", "value": "0"}},
+                {"id": "inc", "type": "set_var", "label": "Inc", "params": {"var_name": "n", "value_type": "expr", "value": "int(ctx['n']) + 1"}},
+                {"id": "chk", "type": "if_condition", "label": "Less3", "params": {"left": "{{n}}", "operator": "<", "right": "3"}},
+                {"id": "fin", "type": "file_rw", "label": "Save", "params": {"mode": "write", "file_path": out_txt, "content": "N={{n}}"}},
+            ],
+            "edges": [
+                {"id": "e1", "from": "s", "fromPort": "out", "to": "init", "toPort": "in"},
+                {"id": "e2", "from": "init", "fromPort": "out", "to": "inc", "toPort": "in"},
+                {"id": "e3", "from": "inc", "fromPort": "out", "to": "chk", "toPort": "in"},
+                {"id": "e4", "from": "chk", "fromPort": "true", "to": "inc", "toPort": "in"},
+                {"id": "e5", "from": "chk", "fromPort": "false", "to": "fin", "toPort": "in"},
+            ],
+        }
+        res = compile_graph_to_python(graph)
+        assert res["ok"], res
+        assert res["mode"] == "state_machine"
+        script = Path(tmp) / "cycle.py"
+        script.write_text(res["code"], encoding="utf-8")
+        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, proc.stderr
+        assert Path(out_txt).read_text(encoding="utf-8").strip() == "N=3"
+        print("[PASS] Cyclic state-machine compiled & executed cleanly -> N=3")
+
+
+def test_flask_api_and_live_runtime() -> None:
+    client = app.test_client()
+    assert client.get("/").status_code == 200
+    schema = client.get("/api/schema").get_json()
+    assert len(schema["nodes"]) >= 20
+    flows = client.get("/api/flows").get_json()
+    assert len(flows["flows"]) >= 2
+    wins = client.get("/api/windows").get_json()
+    assert wins["ok"] is True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_txt = str(Path(tmp) / "live.txt")
+        graph = {
+            "name": "live_test",
+            "nodes": [
+                {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+                {"id": "v", "type": "set_var", "label": "Set", "params": {"var_name": "msg", "value_type": "text", "value": "hello_live"}},
+                {"id": "w", "type": "file_rw", "label": "Write", "params": {"mode": "write", "file_path": out_txt, "content": "{{msg}}"}},
+            ],
+            "edges": [
+                {"id": "e1", "from": "s", "fromPort": "out", "to": "v", "toPort": "in"},
+                {"id": "e2", "from": "v", "fromPort": "out", "to": "w", "toPort": "in"},
+            ],
+        }
+        r = client.post("/api/run", json=graph)
+        assert r.status_code == 200 and r.get_json()["ok"]
+        for _ in range(40):
+            if not client.get("/api/status").get_json()["running"]:
+                break
+            time.sleep(0.05)
+        assert Path(out_txt).read_text(encoding="utf-8").strip() == "hello_live"
+        print("[PASS] Flask API + live FlowRuntime executed cleanly -> hello_live")
+
+
+def test_vision_and_system_imports() -> None:
+    import cv2
+    import mss
+    import pyautogui
+    import pyperclip
+    import webview
+    import win32gui
+    from rapidocr_onnxruntime import RapidOCR
+
+    assert cv2 and mss and pyautogui and pyperclip and webview and win32gui and RapidOCR
+    print("[PASS] All Windows 1A+1B native packages import cleanly")
+
+
+if __name__ == "__main__":
+    test_vision_and_system_imports()
+    test_compile_demo_flows()
+    test_compile_and_execute_diamond_and_loop()
+    test_compile_and_execute_cyclic_state_machine()
+    test_flask_api_and_live_runtime()
+    print("\nALL TESTS PASSED!")

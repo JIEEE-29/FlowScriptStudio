@@ -1,0 +1,389 @@
+"""Live graph execution engine with SSE telemetry and global F10 emergency stop."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from collections import defaultdict
+from datetime import datetime
+from typing import Any
+
+from core import actions
+from core.schema import NODE_SCHEMAS
+
+
+class FlowRuntime:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = False
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._subscribers: list[queue.Queue] = []
+        self._hotkey_listener = None
+        self._start_global_hotkey()
+
+    def _start_global_hotkey(self) -> None:
+        try:
+            from pynput import keyboard
+
+            def on_press(key):
+                if key == keyboard.Key.f10 and self.is_running():
+                    self.stop(reason="全局热键 F10 触发急停")
+
+            self._hotkey_listener = keyboard.Listener(on_press=on_press)
+            self._hotkey_listener.daemon = True
+            self._hotkey_listener.start()
+        except Exception:
+            self._hotkey_listener = None
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    def subscribe(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=200)
+        with self._lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue) -> None:
+        with self._lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def _emit(self, event_type: str, data: dict[str, Any]) -> None:
+        payload = {
+            "type": event_type,
+            "time": datetime.now().strftime("%H:%M:%S"),
+            **data,
+        }
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(payload)
+                except Exception:
+                    pass
+
+    def _log(self, message: str, level: str = "info", node_id: str | None = None) -> None:
+        self._emit("log", {"message": message, "level": level, "nodeId": node_id})
+
+    def start(self, graph: dict[str, Any]) -> tuple[bool, str]:
+        with self._lock:
+            if self._running:
+                return False, "已有流程正在运行，请先停止"
+            self._running = True
+            self._stop_event.clear()
+
+        self._thread = threading.Thread(target=self._run_worker, args=(graph,), daemon=True)
+        self._thread.start()
+        return True, "开始执行"
+
+    def stop(self, reason: str = "用户手动停止") -> bool:
+        if not self.is_running():
+            return False
+        self._stop_event.set()
+        self._log(reason, level="warn")
+        return True
+
+    def _stop_check(self) -> bool:
+        return self._stop_event.is_set()
+
+    def _run_worker(self, graph: dict[str, Any]) -> None:
+        ctx: dict[str, Any] = {}
+        nodes = {n["id"]: n for n in graph.get("nodes", [])}
+        out_map: dict[str, dict[str, str]] = defaultdict(dict)
+        for e in graph.get("edges", []):
+            src, dst = e.get("from"), e.get("to")
+            port = e.get("fromPort", "out")
+            if src in nodes and dst in nodes:
+                out_map[src][port] = dst
+
+        start_nodes = [n for n in nodes.values() if n.get("type") == "start"]
+        self._emit("run_start", {"flowName": graph.get("name", "未命名流程")})
+
+        if not start_nodes:
+            self._log("未找到「开始」节点，无法启动", level="error")
+            self._finish("error")
+            return
+
+        start_node = start_nodes[0]
+        try:
+            import pyautogui
+            pyautogui.FAILSAFE = bool(start_node.get("params", {}).get("fail_safe", True))
+        except Exception:
+            pass
+
+        self._log("流程开始执行（随时按 F10 可紧急停止）", level="info")
+        steps_executed = 0
+        max_steps = 10000
+
+        def exec_chain(nid: str | None) -> None:
+            nonlocal steps_executed
+            cur = nid
+            while cur:
+                actions.check_stop(self._stop_check)
+                steps_executed += 1
+                if steps_executed > max_steps:
+                    raise RuntimeError(f"执行步数超过上限 ({max_steps})，已自动中止以防死循环")
+
+                node = nodes.get(cur)
+                if not node:
+                    return
+
+                ntype = node["type"]
+                p = node.get("params", {})
+                title = node.get("label") or NODE_SCHEMAS.get(ntype, {}).get("title", ntype)
+                outs = out_map.get(cur, {})
+
+                self._emit("node_start", {"nodeId": cur, "title": title})
+                t0 = time.perf_counter()
+
+                try:
+                    if ntype == "loop_count":
+                        cnt = int(actions.parse_number(p.get("count", 3), ctx, 0))
+                        idx_var = (p.get("index_var") or "loop_i").strip() or "loop_i"
+                        interval = actions.parse_number(p.get("interval", 0.2), ctx, 0.2)
+                        self._log(f"[{title}] 计划循环 {cnt} 次", level="info", node_id=cur)
+                        for i in range(1, max(0, cnt) + 1):
+                            actions.check_stop(self._stop_check)
+                            ctx[idx_var] = i
+                            self._emit("vars_update", {"vars": dict(ctx)})
+                            if "body" in outs:
+                                exec_chain(outs["body"])
+                            if interval > 0 and i < cnt:
+                                actions.sleep_interruptible(interval, self._stop_check)
+                        elapsed = int((time.perf_counter() - t0) * 1000)
+                        self._emit("node_done", {"nodeId": cur, "ms": elapsed, "branch": "done"})
+                        cur = outs.get("done")
+                        continue
+
+                    branch, detail = self._execute_single_node(node, ctx)
+                    elapsed = int((time.perf_counter() - t0) * 1000)
+                    if detail:
+                        self._log(f"[{title}] {detail}", level="info", node_id=cur)
+                    self._emit("vars_update", {"vars": dict(ctx)})
+                    self._emit("node_done", {"nodeId": cur, "ms": elapsed, "branch": branch})
+                    cur = outs.get(branch)
+
+                except actions.StopRequested:
+                    raise
+                except Exception as exc:
+                    self._emit("node_error", {"nodeId": cur, "error": str(exc)})
+                    self._log(f"[{title}] 执行失败: {exc}", level="error", node_id=cur)
+                    raise
+
+        try:
+            exec_chain(start_node["id"])
+            self._log(f"流程执行完成（共执行 {steps_executed} 个节点）", level="success")
+            self._finish("completed")
+        except actions.StopRequested:
+            self._log("流程已停止", level="warn")
+            self._finish("stopped")
+        except Exception:
+            self._finish("error")
+
+    def _finish(self, status: str) -> None:
+        with self._lock:
+            self._running = False
+        self._emit("run_end", {"status": status})
+
+    def _execute_single_node(self, node: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, str]:
+        ntype = node["type"]
+        p = node.get("params", {})
+
+        if ntype == "start":
+            d = actions.parse_number(p.get("delay_before", 0.5), ctx, 0.5)
+            if d > 0:
+                actions.sleep_interruptible(d, self._stop_check)
+            return "out", f"等待 {d:.2f}s 后启动" if d > 0 else "已启动"
+
+        if ntype == "delay":
+            sec = actions.parse_number(p.get("seconds", 1.0), ctx, 1.0)
+            jit = actions.parse_number(p.get("random_jitter", 0.0), ctx, 0.0)
+            actual = actions.delay_with_jitter(sec, jit, self._stop_check)
+            return "out", f"等待 {actual:.2f}s"
+
+        if ntype == "set_var":
+            vn = (p.get("var_name") or "var").strip()
+            vt = p.get("value_type", "text")
+            raw = p.get("value", "")
+            if vt == "number":
+                ctx[vn] = actions.parse_number(raw, ctx, 0.0)
+            elif vt == "expr":
+                ctx[vn] = eval(str(raw), {"__builtins__": {"int": int, "float": float, "str": str, "len": len, "abs": abs, "round": round}}, {"ctx": ctx})
+            else:
+                ctx[vn] = actions.render_template(raw, ctx)
+            return "out", f"{vn} = {ctx[vn]!r}"
+
+        if ntype == "log":
+            msg = actions.render_template(p.get("message", ""), ctx)
+            lvl = p.get("level", "info")
+            self._log(msg, level=lvl, node_id=node["id"])
+            return "out", ""
+
+        if ntype == "if_condition":
+            ok = actions.evaluate_condition(p.get("left", ""), p.get("operator", "=="), p.get("right", ""), ctx)
+            return ("true" if ok else "false"), f"判断结果: {'成立' if ok else '不成立'}"
+
+        if ntype == "mouse_move":
+            x = actions.parse_int_or_none(p.get("x"), ctx)
+            y = actions.parse_int_or_none(p.get("y"), ctx)
+            if x is None or y is None:
+                raise ValueError("请填写 X 和 Y 坐标")
+            dur = actions.parse_number(p.get("duration", 0.2), ctx, 0.2)
+            actions.mouse_move(x, y, dur)
+            return "out", f"移动到 ({x}, {y})"
+
+        if ntype == "mouse_click":
+            x = actions.parse_int_or_none(p.get("x"), ctx)
+            y = actions.parse_int_or_none(p.get("y"), ctx)
+            btn = p.get("button", "left")
+            clicks = int(actions.parse_number(p.get("clicks", 1), ctx, 1))
+            dur = actions.parse_number(p.get("duration", 0.12), ctx, 0.12)
+            actions.mouse_click(x, y, btn, clicks, dur)
+            pos = f"({x}, {y})" if x is not None and y is not None else "当前位置"
+            return "out", f"{btn} 点击 {clicks} 次 @ {pos}"
+
+        if ntype == "mouse_drag":
+            sx = actions.parse_int_or_none(p.get("start_x"), ctx)
+            sy = actions.parse_int_or_none(p.get("start_y"), ctx)
+            ex = actions.parse_int_or_none(p.get("end_x"), ctx)
+            ey = actions.parse_int_or_none(p.get("end_y"), ctx)
+            if None in (sx, sy, ex, ey):
+                raise ValueError("请填写完整的起点与终点坐标")
+            actions.mouse_drag(sx, sy, ex, ey, p.get("button", "left"), actions.parse_number(p.get("duration", 0.35), ctx, 0.35))
+            return "out", f"拖拽 ({sx},{sy}) -> ({ex},{ey})"
+
+        if ntype == "mouse_scroll":
+            amt = int(actions.parse_number(p.get("amount", -360), ctx, -360))
+            x = actions.parse_int_or_none(p.get("x"), ctx)
+            y = actions.parse_int_or_none(p.get("y"), ctx)
+            actions.mouse_scroll(amt, x, y)
+            return "out", f"滚轮 {amt}"
+
+        if ntype == "key_press":
+            keys = actions.render_template(p.get("keys", "enter"), ctx)
+            presses = int(actions.parse_number(p.get("presses", 1), ctx, 1))
+            interval = actions.parse_number(p.get("interval", 0.05), ctx, 0.05)
+            actions.key_press(keys, presses, interval)
+            return "out", f"按键 {keys} x{presses}"
+
+        if ntype == "type_text":
+            text = actions.render_template(p.get("text", ""), ctx)
+            actions.type_text(text, p.get("mode", "paste"), bool(p.get("press_enter", False)))
+            preview = text if len(text) <= 24 else text[:24] + "..."
+            return "out", f"输入文本: {preview}"
+
+        if ntype == "find_image":
+            tpl_path = actions.render_template(p.get("template_path", ""), ctx)
+            if not tpl_path:
+                raise ValueError("请先框选或填写模板图片路径")
+            region = actions.parse_region(p.get("region", ""), ctx)
+            res = actions.find_image(
+                template_path=tpl_path,
+                confidence=actions.parse_number(p.get("confidence", 0.85), ctx, 0.85),
+                timeout=actions.parse_number(p.get("timeout", 3.0), ctx, 3.0),
+                region=region,
+                click_action=p.get("click_action", "left"),
+                offset_x=int(actions.parse_number(p.get("offset_x", 0), ctx, 0)),
+                offset_y=int(actions.parse_number(p.get("offset_y", 0), ctx, 0)),
+                stop_check=self._stop_check,
+            )
+            prefix = (p.get("save_var") or "img").strip() or "img"
+            if res["found"]:
+                ctx[f"{prefix}_x"] = res["x"]
+                ctx[f"{prefix}_y"] = res["y"]
+                return "true", f"找到目标 ({res['x']}, {res['y']}) 相似度 {res['score']}"
+            return "false", f"未找到目标 (最高相似度 {res['score']})"
+
+        if ntype == "check_pixel":
+            x = actions.parse_int_or_none(p.get("x"), ctx)
+            y = actions.parse_int_or_none(p.get("y"), ctx)
+            if x is None or y is None:
+                raise ValueError("请填写 X 和 Y 坐标")
+            res = actions.check_pixel(
+                x, y,
+                actions.render_template(p.get("color", "#FFFFFF"), ctx),
+                int(actions.parse_number(p.get("tolerance", 15), ctx, 15)),
+            )
+            return ("true" if res["matched"] else "false"), f"当前 {res['actual']} vs 目标 {res['target']}"
+
+        if ntype == "ocr_screen":
+            region = actions.parse_region(p.get("region", ""), ctx)
+            target = actions.render_template(p.get("target_text", ""), ctx)
+            res = actions.ocr_screen(region, target, bool(p.get("click_if_found", False)))
+            save_var = (p.get("save_var") or "ocr_text").strip() or "ocr_text"
+            ctx[save_var] = res["text"]
+            if target:
+                if res["found"]:
+                    ctx[f"{save_var}_x"] = res["x"]
+                    ctx[f"{save_var}_y"] = res["y"]
+                    return "true", f"找到文字「{target}」@ ({res['x']}, {res['y']})"
+                return "false", f"未识别到关键词「{target}」"
+            short = res["text"].replace("\n", " ")[:40]
+            return ("true" if res["found"] else "false"), f"OCR 识别: {short or '(空)'}"
+
+        if ntype == "screenshot":
+            region = actions.parse_region(p.get("region", ""), ctx)
+            sp = actions.render_template(p.get("save_path", "exports/screen.png"), ctx)
+            out = actions.save_screenshot(sp, region)
+            return "out", f"已保存截图 -> {out.name}"
+
+        if ntype == "window_control":
+            kw = actions.render_template(p.get("title_keyword", ""), ctx)
+            res = actions.window_control(
+                kw,
+                p.get("action", "activate"),
+                actions.parse_int_or_none(p.get("x"), ctx),
+                actions.parse_int_or_none(p.get("y"), ctx),
+                actions.parse_int_or_none(p.get("width"), ctx),
+                actions.parse_int_or_none(p.get("height"), ctx),
+            )
+            if res["found"]:
+                return "true", f"已操作窗口「{res['title']}」({p.get('action', 'activate')})"
+            return "false", f"未找到包含「{kw}」的窗口"
+
+        if ntype == "launch_app":
+            t = actions.render_template(p.get("target", ""), ctx)
+            a = actions.render_template(p.get("args", ""), ctx)
+            w = actions.parse_number(p.get("wait_seconds", 1.0), ctx, 1.0)
+            actions.launch_app(t, a, w, self._stop_check)
+            return "out", f"已启动 {t}"
+
+        if ntype == "run_command":
+            cmd = actions.render_template(p.get("command", ""), ctx)
+            timeout = actions.parse_number(p.get("timeout", 15), ctx, 15)
+            res = actions.run_command(cmd, timeout)
+            vn = (p.get("save_var") or "cmd_out").strip() or "cmd_out"
+            ctx[vn] = res["output"]
+            return "out", f"命令退出码 {res['returncode']}"
+
+        if ntype == "clipboard":
+            mode = p.get("mode", "read")
+            if mode == "write":
+                txt = actions.render_template(p.get("text", ""), ctx)
+                actions.clipboard_op("write", txt)
+                return "out", f"已写入剪贴板 ({len(txt)} 字符)"
+            val = actions.clipboard_op("read")
+            vn = (p.get("var_name") or "clip_text").strip() or "clip_text"
+            ctx[vn] = val
+            return "out", f"已读取剪贴板 -> {vn} ({len(val)} 字符)"
+
+        if ntype == "file_rw":
+            mode = p.get("mode", "append")
+            fp = actions.render_template(p.get("file_path", "exports/output.txt"), ctx)
+            content = actions.render_template(p.get("content", ""), ctx)
+            res = actions.file_rw(mode, fp, content)
+            if mode == "read":
+                vn = (p.get("var_name") or "file_text").strip() or "file_text"
+                ctx[vn] = res
+                return "out", f"已读取文件 -> {vn} ({len(res)} 字符)"
+            return "out", f"已{'覆盖' if mode == 'write' else '追加'}写入 {fp}"
+
+        raise ValueError(f"未知节点类型: {ntype}")

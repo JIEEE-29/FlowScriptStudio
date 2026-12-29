@@ -1,0 +1,85 @@
+{
+  "name": "示例_视觉识字与条件分支",
+  "nodes": [
+    {
+      "id": "start_v",
+      "type": "start",
+      "label": "开始",
+      "x": 72,
+      "y": 176,
+      "params": {
+        "delay_before": 0.3,
+        "fail_safe": true,
+        "note": "演示：OCR 识别屏幕文字，并用条件分支记录到文件"
+      }
+    },
+    {
+      "id": "node_ocr",
+      "type": "ocr_screen",
+      "label": "识别屏幕文字",
+      "x": 352,
+      "y": 176,
+      "params": {
+        "region": "",
+        "target_text": "",
+        "click_if_found": false,
+        "save_var": "ocr_text"
+      }
+    },
+    {
+      "id": "node_if",
+      "type": "if_condition",
+      "label": "判断是否包含关键词",
+      "x": 640,
+      "y": 112,
+      "params": {
+        "left": "{{ocr_text}}",
+        "operator": "not_empty",
+        "right": ""
+      }
+    },
+    {
+      "id": "node_write",
+      "type": "file_rw",
+      "label": "追加写入识别记录",
+      "x": 936,
+      "y": 56,
+      "params": {
+        "mode": "append",
+        "file_path": "exports/ocr_log.txt",
+        "content": "{{ocr_text}}",
+        "var_name": "file_text"
+      }
+    },
+    {
+      "id": "node_ok",
+      "type": "log",
+      "label": "记录成功",
+      "x": 1224,
+      "y": 56,
+      "params": {
+        "message": "OCR 识别成功，已写入 exports/ocr_log.txt",
+        "level": "success"
+      }
+    },
+    {
+      "id": "node_fail",
+      "type": "log",
+      "label": "未识别到文字",
+      "x": 936,
+      "y": 248,
+      "params": {
+        "message": "当前屏幕区域未识别到有效文字",
+        "level": "warn"
+      }
+    }
+  ],
+  "edges": [
+    { "id": "ev1", "from": "start_v", "fromPort": "out", "to": "node_ocr", "toPort": "in" },
+    { "id": "ev2", "from": "node_ocr", "fromPort": "true", "to": "node_if", "toPort": "in" },
+    { "id": "ev3", "from": "node_ocr", "fromPort": "false", "to": "node_fail", "toPort": "in" },
+    { "id": "ev4", "from": "node_if", "fromPort": "true", "to": "node_write", "toPort": "in" },
+    { "id": "ev5", "from": "node_if", "fromPort": "false", "to": "node_fail", "toPort": "in" },
+    { "id": "ev6", "from": "node_write", "fromPort": "out", "to": "node_ok", "toPort": "in" }
+  ]
+}

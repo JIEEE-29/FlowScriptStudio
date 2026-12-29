@@ -1,0 +1,98 @@
+{
+  "name": "示例_自动打开记事本输入内容",
+  "nodes": [
+    {
+      "id": "node_start",
+      "type": "start",
+      "label": "开始",
+      "x": 72,
+      "y": 176,
+      "params": {
+        "delay_before": 0.5,
+        "fail_safe": true,
+        "note": "示例流程：打开记事本，循环输入 3 行文字并记录日志"
+      }
+    },
+    {
+      "id": "node_launch",
+      "type": "launch_app",
+      "label": "启动记事本",
+      "x": 340,
+      "y": 176,
+      "params": {
+        "target": "notepad.exe",
+        "args": "",
+        "wait_seconds": 1.2
+      }
+    },
+    {
+      "id": "node_win",
+      "type": "window_control",
+      "label": "激活记事本窗口",
+      "x": 620,
+      "y": 176,
+      "params": {
+        "title_keyword": "记事本",
+        "action": "activate",
+        "x": "",
+        "y": "",
+        "width": "",
+        "height": ""
+      }
+    },
+    {
+      "id": "node_loop",
+      "type": "loop_count",
+      "label": "循环输入 3 次",
+      "x": 920,
+      "y": 110,
+      "params": {
+        "count": "3",
+        "index_var": "loop_i",
+        "interval": 0.3
+      }
+    },
+    {
+      "id": "node_type",
+      "type": "type_text",
+      "label": "写入一行文字",
+      "x": 1220,
+      "y": 54,
+      "params": {
+        "text": "第 {{loop_i}} 行：FlowScript Studio 自动控制测试成功！",
+        "mode": "paste",
+        "press_enter": true
+      }
+    },
+    {
+      "id": "node_done_log",
+      "type": "log",
+      "label": "完成提示",
+      "x": 1220,
+      "y": 248,
+      "params": {
+        "message": "记事本自动写入演示已完成！",
+        "level": "success"
+      }
+    },
+    {
+      "id": "node_miss_log",
+      "type": "log",
+      "label": "未找到窗口提示",
+      "x": 920,
+      "y": 330,
+      "params": {
+        "message": "未能定位到记事本窗口，请检查系统语言或窗口标题",
+        "level": "warn"
+      }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "from": "node_start", "fromPort": "out", "to": "node_launch", "toPort": "in" },
+    { "id": "e2", "from": "node_launch", "fromPort": "out", "to": "node_win", "toPort": "in" },
+    { "id": "e3", "from": "node_win", "fromPort": "true", "to": "node_loop", "toPort": "in" },
+    { "id": "e4", "from": "node_win", "fromPort": "false", "to": "node_miss_log", "toPort": "in" },
+    { "id": "e5", "from": "node_loop", "fromPort": "body", "to": "node_type", "toPort": "in" },
+    { "id": "e6", "from": "node_loop", "fromPort": "done", "to": "node_done_log", "toPort": "in" }
+  ]
+}
