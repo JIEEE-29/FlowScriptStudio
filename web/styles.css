@@ -521,6 +521,67 @@ html, body {
   pointer-events: none;
 }
 
+.wire-badge-g {
+  pointer-events: all;
+  cursor: pointer;
+}
+.wire-badge-bg {
+  fill: #151923;
+  stroke: #334155;
+  stroke-width: 1;
+  transition: stroke 140ms ease, fill 140ms ease;
+}
+.wire-group:hover .wire-badge-bg {
+  stroke: #64748b;
+  fill: #1b2130;
+}
+.wire-group.selected .wire-badge-bg {
+  stroke: var(--accent);
+  fill: #162238;
+}
+.wire-group.wire-false .wire-badge-bg {
+  stroke: rgba(239, 68, 68, 0.55);
+}
+.wire-group.selected.wire-false .wire-badge-bg {
+  stroke: var(--accent);
+}
+.wire-badge-txt {
+  fill: #cbd5e1;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-anchor: middle;
+  dominant-baseline: central;
+  user-select: none;
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.preset-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+.preset-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  background: var(--accent-soft);
+}
+
+.dialog-search-wrap {
+  padding: 8px 10px 4px;
+}
+
 .nodes-layer {
   position: absolute;
   top: 0;

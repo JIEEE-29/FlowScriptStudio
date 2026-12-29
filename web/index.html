@@ -82,6 +82,9 @@
                   <feMergeNode in="SourceGraphic" />
                 </feMerge>
               </filter>
+              <marker id="loopArrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="context-stroke" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </marker>
             </defs>
             <g id="edgesGroup"></g>
             <path id="draftWire" class="wire-draft" d="" />
@@ -163,11 +166,14 @@
   <!-- Toast Container -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <!-- Window Picker Popover Dialog -->
+  <!-- Window / Process Picker Dialog -->
   <dialog id="windowDialog" class="studio-dialog">
     <div class="dialog-header">
-      <h3>选择当前打开的 Windows 窗口</h3>
+      <h3 id="windowDialogTitle">选择当前打开的 Windows 窗口</h3>
       <button id="btnCloseWinDialog" class="btn btn-xs btn-ghost">关闭</button>
+    </div>
+    <div class="dialog-search-wrap">
+      <input id="dialogSearchInput" type="text" class="ctx-search" placeholder="输入关键词快速筛选..." autocomplete="off" />
     </div>
     <div id="windowDialogList" class="dialog-list"></div>
   </dialog>

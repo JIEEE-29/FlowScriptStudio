@@ -446,6 +446,8 @@
         return p.target_text ? `查找文字「${p.target_text}」` : `识别文字 -> {{${p.save_var || "ocr_text"}}}`;
       case "screenshot":
         return `保存到 ${p.save_path || "exports/screen.png"}`;
+      case "check_process":
+        return `${p.action_if_found === "kill" ? "检测并结束" : "检测进程"} ${p.process_name || "未填进程"}`;
       case "window_control": {
         const aMap = { activate: "激活", maximize: "最大化", minimize: "最小化", restore: "还原", move_resize: "调整位置", close: "关闭" };
         return `${aMap[p.action] || "操作"}「${p.title_keyword || "未填窗口"}」`;
@@ -454,6 +456,12 @@
         return p.target || "未设置路径";
       case "run_command":
         return p.command || "未填写命令";
+      case "read_external_txt": {
+        const fp = p.file_path || "输入内容.txt";
+        if (p.parse_mode === "kv") return `加载配置 ${fp} (键=值)`;
+        if (p.parse_mode === "line") return `${fp} 第 ${p.line_index || 1} 行 -> {{${p.var_name || "txt_text"}}}`;
+        return `读取 ${fp} -> {{${p.var_name || "txt_text"}}}`;
+      }
       case "clipboard":
         return p.mode === "write" ? `写入: ${p.text || ""}` : `读取 -> {{${p.var_name || "clip_text"}}}`;
       case "file_rw":
@@ -565,7 +573,19 @@
     return worldPoint;
   }
 
-  function makeBezier(x1, y1, x2, y2) {
+  function makeBezier(x1, y1, x2, y2, isSelfLoop = false) {
+    if (isSelfLoop) {
+      const bottomY = Math.max(y1, y2) + 52;
+      const outX = x1 + 38;
+      const inX = x2 - 38;
+      return `M ${x1} ${y1} C ${outX} ${y1}, ${outX} ${bottomY}, ${x1 - 10} ${bottomY} L ${x2 + 10} ${bottomY} C ${inX} ${bottomY}, ${inX} ${y2}, ${x2} ${y2}`;
+    }
+    if (x2 < x1 - 24 && Math.abs(y2 - y1) < 92) {
+      const bottomY = Math.max(y1, y2) + 64;
+      const outX = x1 + 44;
+      const inX = x2 - 44;
+      return `M ${x1} ${y1} C ${outX} ${y1}, ${outX} ${bottomY}, ${x1 - 10} ${bottomY} L ${x2 + 10} ${bottomY} C ${inX} ${bottomY}, ${inX} ${y2}, ${x2} ${y2}`;
+    }
     const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
     return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
   }
@@ -577,7 +597,9 @@
       const p2 = getPortWorldCenter(edge.to, "in", edge.toPort || "in");
       if (!p1 || !p2) continue;
 
-      const d = makeBezier(p1.x, p1.y, p2.x, p2.y);
+      const isSelfLoop = edge.from === edge.to;
+      const isBackLoop = isSelfLoop || p2.x < p1.x - 24;
+      const d = makeBezier(p1.x, p1.y, p2.x, p2.y, isSelfLoop);
       const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
       let cls = "wire-group";
       if (edge.fromPort === "true") cls += " wire-true";
@@ -595,9 +617,43 @@
       const vis = document.createElementNS("http://www.w3.org/2000/svg", "path");
       vis.setAttribute("class", "wire-path");
       vis.setAttribute("d", d);
+      if (isBackLoop) {
+        vis.setAttribute("marker-end", "url(#loopArrow)");
+      }
 
       g.appendChild(hit);
       g.appendChild(vis);
+
+      if (isSelfLoop) {
+        const delayVal = edge.retryDelay !== undefined && edge.retryDelay !== "" ? Number(edge.retryDelay) : 0.5;
+        const maxR = Number(edge.maxRetries) || 0;
+        const labelText = maxR > 0 ? `等待 ${delayVal}s · 限${maxR}次` : `等待 ${delayVal}s 重试`;
+        const midX = (p1.x + p2.x) / 2;
+        const bottomY = Math.max(p1.y, p2.y) + 52;
+        const pillW = Math.max(88, labelText.length * 9 + 18);
+        const pillH = 20;
+
+        const badgeG = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        badgeG.setAttribute("class", "wire-badge-g");
+        const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        rect.setAttribute("class", "wire-badge-bg");
+        rect.setAttribute("x", String(midX - pillW / 2));
+        rect.setAttribute("y", String(bottomY - pillH / 2));
+        rect.setAttribute("width", String(pillW));
+        rect.setAttribute("height", String(pillH));
+        rect.setAttribute("rx", "10");
+
+        const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        txt.setAttribute("class", "wire-badge-txt");
+        txt.setAttribute("x", String(midX));
+        txt.setAttribute("y", String(bottomY));
+        txt.textContent = labelText;
+
+        badgeG.appendChild(rect);
+        badgeG.appendChild(txt);
+        g.appendChild(badgeG);
+      }
+
       elEdgesGroup.appendChild(g);
     }
   }
@@ -679,20 +735,108 @@
   }
 
   // ---------- Inspector Panel ----------
+  function renderEdgeInspector(edge) {
+    const srcNode = state.graph.nodes.find((n) => n.id === edge.from);
+    const dstNode = state.graph.nodes.find((n) => n.id === edge.to);
+    const srcName = srcNode ? (srcNode.label || state.schema.nodes[srcNode.type]?.title || srcNode.type) : edge.from;
+    const dstName = dstNode ? (dstNode.label || state.schema.nodes[dstNode.type]?.title || dstNode.type) : edge.to;
+    const isSelfLoop = edge.from === edge.to;
+    const delayVal = edge.retryDelay !== undefined && edge.retryDelay !== "" ? edge.retryDelay : 1;
+    const maxR = edge.maxRetries !== undefined && edge.maxRetries !== "" ? edge.maxRetries : 0;
+
+    if (isSelfLoop) {
+      elInspector.innerHTML = `
+        <div class="insp-head">
+          <span class="insp-head-icon" style="background:rgba(245,158,11,0.16);color:#f59e0b">${FlowIcons.get("repeat", 16)}</span>
+          <div class="insp-head-meta">
+            <div class="insp-type-tag">自循环等待连线</div>
+            <div class="insp-desc">${escHtml(srcName)}（${escHtml(edge.fromPort || "out")}）→ 重试自身</div>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">重试等待间隔 (秒)</label>
+          <input type="number" class="field-input" id="edgeRetryDelay" value="${escHtml(delayVal)}" min="0.05" step="0.1" />
+          <div class="preset-row">
+            <button type="button" class="preset-chip" data-delay="0.5">0.5s</button>
+            <button type="button" class="preset-chip" data-delay="1">1s</button>
+            <button type="button" class="preset-chip" data-delay="2">2s</button>
+            <button type="button" class="preset-chip" data-delay="5">5s</button>
+            <button type="button" class="preset-chip" data-delay="10">10s</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">最大重试次数（0 = 一直等待直到成功）</label>
+          <input type="number" class="field-input" id="edgeMaxRetries" value="${escHtml(maxR)}" min="0" step="1" />
+        </div>
+
+        <ul class="guide-list" style="margin-top:8px;">
+          <li>未命中时会等待设定的秒数再重试，随时按 <strong>F10</strong> 可紧急停止。</li>
+          <li>如果 OCR 耗时较长，建议点节点里的「框选识别区域」只识别按钮周围区域，速度可快 10 倍以上。</li>
+        </ul>
+
+        <div class="insp-footer">
+          <button type="button" class="btn btn-danger-ghost" id="btnDeleteEdge">${FlowIcons.get("trash", 13)} 断开连线</button>
+        </div>
+      `;
+
+      const inpDelay = $("edgeRetryDelay");
+      const inpMax = $("edgeMaxRetries");
+      const syncEdge = () => {
+        edge.retryDelay = Math.max(0.05, Number(inpDelay.value) || 0.5);
+        edge.maxRetries = Math.max(0, Math.floor(Number(inpMax.value) || 0));
+        renderEdges();
+        scheduleCompile();
+      };
+      inpDelay.addEventListener("input", syncEdge);
+      inpDelay.addEventListener("change", () => { syncEdge(); pushHistory(); });
+      inpMax.addEventListener("input", syncEdge);
+      inpMax.addEventListener("change", () => { syncEdge(); pushHistory(); });
+
+      elInspector.querySelectorAll(".preset-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          inpDelay.value = chip.dataset.delay;
+          syncEdge();
+          pushHistory();
+        });
+      });
+      $("btnDeleteEdge").addEventListener("click", deleteSelected);
+      return;
+    }
+
+    elInspector.innerHTML = `
+      <div class="insp-head">
+        <span class="insp-head-icon" style="background:var(--accent-soft);color:#60a5fa">${FlowIcons.get("git-branch", 16)}</span>
+        <div class="insp-head-meta">
+          <div class="insp-type-tag">流程连线</div>
+          <div class="insp-desc">${escHtml(srcName)} → ${escHtml(dstName)}</div>
+        </div>
+      </div>
+      <div class="insp-footer">
+        <button type="button" class="btn btn-danger-ghost" id="btnDeleteEdge">${FlowIcons.get("trash", 13)} 断开连线</button>
+      </div>
+    `;
+    $("btnDeleteEdge").addEventListener("click", deleteSelected);
+  }
+
   function renderInspector() {
     const node = state.graph.nodes.find((n) => n.id === state.selectedNodeId);
     if (!node) {
-      const edgeHint = state.selectedEdgeId
-        ? `<div class="guide-list"><li>已选中一条连线，按 <strong>Delete</strong> 键即可断开连接。</li></div>`
-        : "";
+      if (state.selectedEdgeId) {
+        const edge = state.graph.edges.find((e) => e.id === state.selectedEdgeId);
+        if (edge) {
+          renderEdgeInspector(edge);
+          return;
+        }
+      }
       elInspector.innerHTML = `
         <div class="inspector-empty">
           <h4>快速上手</h4>
-          ${edgeHint}
           <ul class="guide-list">
             <li><strong>添加节点</strong>：点击或拖拽左侧节点，或在画布空白处<strong>右键</strong>快速插入。</li>
-            <li><strong>连线控制</strong>：从节点右侧圆点拖到下一个节点左侧圆点即可串起流程。</li>
-            <li><strong>屏幕拾取</strong>：选中鼠标/找图/取色/窗口节点后，点上方拾取按钮直接框选桌面。</li>
+            <li><strong>自循环等待</strong>：把「未找到 / 不存在」拖回自身左侧「触发」口，点连线可设重试间隔秒数。</li>
+            <li><strong>外部 TXT 填表</strong>：用「读取外部 TXT」加载同目录 TXT，后续「输入文本」写 <code>{{txt_text}}</code> 或 <code>{{账号}}</code> 即可自动填写。</li>
             <li><strong>编译导出</strong>：随时切到「编译代码」查看实时生成的 Python 脚本。</li>
           </ul>
         </div>
@@ -707,7 +851,13 @@
       ? `<div class="insp-tools">
           ${schema.tools
             .map((t) => {
-              const icon = t.action.includes("capture") ? "crop" : t.action === "pick_window" ? "app-window" : "crosshair";
+              const iconMap = {
+                pick_window: "app-window",
+                pick_process: "cpu",
+                pick_txt_file: "folder-open",
+                open_txt_file: "file-text",
+              };
+              const icon = iconMap[t.action] || (t.action.includes("capture") ? "crop" : "crosshair");
               return `<button type="button" class="tool-pill" data-tool-action="${t.action}">${FlowIcons.get(icon, 13)} ${escHtml(t.label)}</button>`;
             })
             .join("")}
@@ -865,6 +1015,38 @@
     if (sumEl) sumEl.textContent = summarizeNode(node);
   }
 
+  function openSearchableDialog(title, items, onPick) {
+    $("windowDialogTitle").textContent = title;
+    const searchEl = $("dialogSearchInput");
+    searchEl.value = "";
+    const renderList = (q) => {
+      const kw = q.trim().toLowerCase();
+      const filtered = items.filter((it) => !kw || it.label.toLowerCase().includes(kw));
+      elWinDialogList.innerHTML = filtered.length
+        ? filtered
+            .map(
+              (it, i) => `
+            <button type="button" class="win-row" data-idx="${i}">
+              <span>${escHtml(it.label)}</span>
+              <span class="win-size">${escHtml(it.meta || "")}</span>
+            </button>`
+            )
+            .join("")
+        : '<div style="padding:14px;color:var(--text-muted);">没有匹配项</div>';
+      elWinDialogList.querySelectorAll(".win-row").forEach((row) => {
+        row.addEventListener("click", () => {
+          const picked = filtered[Number(row.dataset.idx)];
+          elWinDialog.close();
+          if (picked) onPick(picked);
+        });
+      });
+    };
+    searchEl.oninput = () => renderList(searchEl.value);
+    renderList("");
+    elWinDialog.showModal();
+    searchEl.focus();
+  }
+
   async function handleNodeTool(node, action) {
     if (action === "pick_window") {
       const res = await api("/api/windows");
@@ -872,28 +1054,65 @@
         toast(res.error || "获取窗口列表失败", "err");
         return;
       }
-      elWinDialogList.innerHTML = (res.windows || []).length
-        ? res.windows
-            .map(
-              (w) => `
-            <button type="button" class="win-row" data-title="${escHtml(w.title)}">
-              <span>${escHtml(w.title)}</span>
-              <span class="win-size">${w.width}×${w.height}</span>
-            </button>`
-            )
-            .join("")
-        : '<div style="padding:14px;color:var(--text-muted);">未检测到可见窗口</div>';
-      elWinDialogList.querySelectorAll(".win-row").forEach((row) => {
-        row.addEventListener("click", () => {
-          node.params.title_keyword = row.dataset.title;
-          elWinDialog.close();
-          pushHistory();
-          renderAll();
-          scheduleCompile();
-          toast(`已选中窗口「${row.dataset.title}」`, "ok");
-        });
+      const items = (res.windows || []).map((w) => ({ label: w.title, value: w.title, meta: `${w.width}×${w.height}` }));
+      openSearchableDialog("选择当前打开的 Windows 窗口", items, (picked) => {
+        node.params.title_keyword = picked.value;
+        pushHistory();
+        renderAll();
+        scheduleCompile();
+        toast(`已选中窗口「${picked.label}」`, "ok");
       });
-      elWinDialog.showModal();
+      return;
+    }
+
+    if (action === "pick_process") {
+      const res = await api("/api/processes");
+      if (!res.ok) {
+        toast(res.error || "获取进程列表失败", "err");
+        return;
+      }
+      const items = (res.processes || []).map((p) => ({
+        label: p.name,
+        value: p.name,
+        meta: p.count > 1 ? `${p.count} 个实例` : `PID ${p.pids[0]}`,
+      }));
+      openSearchableDialog("选择当前运行中的进程", items, (picked) => {
+        node.params.process_name = picked.value;
+        pushHistory();
+        renderAll();
+        scheduleCompile();
+        toast(`已选中进程「${picked.label}」`, "ok");
+      });
+      return;
+    }
+
+    if (action === "pick_txt_file") {
+      const res = await api("/api/file/pick_txt", { method: "POST" });
+      if (!res.ok || res.cancelled) {
+        if (res.error) toast(`选择失败: ${res.error}`, "err");
+        return;
+      }
+      node.params.file_path = res.display_path || res.path;
+      pushHistory();
+      renderAll();
+      scheduleCompile();
+      toast(`已关联外部 TXT: ${node.params.file_path}`, "ok");
+      return;
+    }
+
+    if (action === "open_txt_file") {
+      const res = await api("/api/file/open_txt", {
+        method: "POST",
+        body: JSON.stringify({
+          file_path: node.params.file_path || "输入内容.txt",
+          parse_mode: node.params.parse_mode || "whole",
+        }),
+      });
+      if (res.ok) {
+        toast(`已打开 ${res.path}，保存后运行脚本即生效`, "ok");
+      } else {
+        toast(res.error || "打开文件失败", "err");
+      }
       return;
     }
 
@@ -1399,7 +1618,13 @@
         renderEdges();
       } else if (interaction.type === "wire") {
         const cur = screenToWorld(e.clientX, e.clientY);
-        elDraftWire.setAttribute("d", makeBezier(interaction.startPt.x, interaction.startPt.y, cur.x, cur.y));
+        const selfIn = getPortWorldCenter(interaction.fromId, "in", "in");
+        const nearSelfIn = selfIn && Math.hypot(cur.x - selfIn.x, cur.y - selfIn.y) < 52;
+        if (nearSelfIn) {
+          elDraftWire.setAttribute("d", makeBezier(interaction.startPt.x, interaction.startPt.y, selfIn.x, selfIn.y, true));
+        } else {
+          elDraftWire.setAttribute("d", makeBezier(interaction.startPt.x, interaction.startPt.y, cur.x, cur.y, false));
+        }
       }
     });
 
@@ -1412,13 +1637,36 @@
         if (interaction.moved) pushHistory();
       } else if (interaction.type === "wire") {
         elDraftWire.setAttribute("d", "");
-        // Find dropped target node or input port
-        const targetEl = document.elementFromPoint(e.clientX, e.clientY);
-        const inDot = targetEl?.closest(".port-dot[data-role='in']");
-        const targetNodeEl = targetEl?.closest(".flow-node");
-        const toId = inDot ? inDot.dataset.node : targetNodeEl?.dataset.nodeId;
+        // Magnetic snap to any nearby input port dot (within 28px screen radius)
+        let toId = null;
+        let bestDist = 28;
+        elNodesLayer.querySelectorAll(".port-dot[data-role='in']").forEach((dot) => {
+          const r = dot.getBoundingClientRect();
+          const dist = Math.hypot(e.clientX - (r.left + r.width / 2), e.clientY - (r.top + r.height / 2));
+          if (dist < bestDist) {
+            bestDist = dist;
+            toId = dot.dataset.node;
+          }
+        });
 
-        if (toId && toId !== interaction.fromId) {
+        // Fallback to node card drop (for self-loop, require dropping on left half or near input port)
+        if (!toId) {
+          const targetEl = document.elementFromPoint(e.clientX, e.clientY);
+          const targetNodeEl = targetEl?.closest(".flow-node");
+          if (targetNodeEl) {
+            const candidateId = targetNodeEl.dataset.nodeId;
+            if (candidateId !== interaction.fromId) {
+              toId = candidateId;
+            } else {
+              const nr = targetNodeEl.getBoundingClientRect();
+              if (e.clientX < nr.left + nr.width * 0.45) {
+                toId = candidateId;
+              }
+            }
+          }
+        }
+
+        if (toId) {
           const toNode = state.graph.nodes.find((n) => n.id === toId);
           const toSchema = toNode && state.schema.nodes[toNode.type];
           if (toSchema && (toSchema.inputs || []).length > 0) {
@@ -1426,15 +1674,25 @@
             state.graph.edges = state.graph.edges.filter(
               (ed) => !(ed.from === interaction.fromId && ed.fromPort === interaction.fromPort)
             );
-            state.graph.edges.push({
+            const newEdge = {
               id: genId("e"),
               from: interaction.fromId,
               fromPort: interaction.fromPort,
               to: toId,
               toPort: "in",
-            });
+            };
+            if (toId === interaction.fromId) {
+              newEdge.retryDelay = 1;
+              newEdge.maxRetries = 0;
+            }
+            state.graph.edges.push(newEdge);
+            if (toId === interaction.fromId) {
+              state.selectedEdgeId = newEdge.id;
+              state.selectedNodeId = null;
+              toast("已建立自循环等待，可在右侧设置重试间隔秒数", "ok");
+            }
             pushHistory();
-            renderEdges();
+            renderAll();
             scheduleCompile();
           }
         }

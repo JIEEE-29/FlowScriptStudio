@@ -172,6 +172,70 @@ def api_windows():
         return jsonify({"ok": False, "error": str(exc), "windows": []})
 
 
+@app.route("/api/processes", methods=["GET"])
+def api_processes():
+    try:
+        procs = actions.list_running_processes()
+        return jsonify({"ok": True, "processes": procs})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "processes": []})
+
+
+@app.route("/api/file/pick_txt", methods=["POST"])
+def api_pick_txt():
+    tmp_fd, tmp_out_path = tempfile.mkstemp(prefix="fss_txt_", suffix=".json")
+    os.close(tmp_fd)
+    out_file = Path(tmp_out_path)
+
+    if IS_FROZEN:
+        cmd = [sys.executable, "--screen-tool", "pick_txt", str(APP_DIR), "--out-file", str(out_file)]
+    else:
+        cmd = [sys.executable, "-m", "core.screen_tools", "pick_txt", str(APP_DIR), "--out-file", str(out_file)]
+
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True, timeout=120, creationflags=creationflags)
+        raw = out_file.read_text(encoding="utf-8-sig").strip() if out_file.exists() else (proc.stdout or "").strip()
+        data = json.loads(raw) if raw else {"cancelled": True}
+        if not data.get("cancelled") and data.get("path"):
+            picked = Path(data["path"]).resolve()
+            try:
+                rel = picked.relative_to(APP_DIR.resolve())
+                data["display_path"] = str(rel).replace("\\", "/")
+            except ValueError:
+                data["display_path"] = str(picked)
+        return jsonify({"ok": True, **data})
+    except Exception as exc:
+        return jsonify({"ok": False, "cancelled": True, "error": str(exc)})
+    finally:
+        try:
+            out_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+@app.route("/api/file/open_txt", methods=["POST"])
+def api_open_txt():
+    payload = request.get_json(force=True) or {}
+    file_path = (payload.get("file_path") or "输入内容.txt").strip() or "输入内容.txt"
+    parse_mode = payload.get("parse_mode", "whole")
+    p = actions.resolve_path(file_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if not p.exists():
+        if parse_mode == "kv":
+            sample = "# 键值对配置示例：后续节点可直接用 {{账号}}、{{密码}} 引用\n账号=your_username\n密码=your_password\n"
+        elif parse_mode == "line":
+            sample = "第1行要填写的内容\n第2行要填写的内容\n第3行要填写的内容\n"
+        else:
+            sample = "在这里写入你要自动填写的文本内容，保存后运行脚本即可生效。"
+        p.write_text(sample, encoding="utf-8")
+    try:
+        os.startfile(str(p))
+        return jsonify({"ok": True, "path": str(p), "created": True})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)})
+
+
 @app.route("/api/screen/<mode>", methods=["POST"])
 def api_screen_tool(mode: str):
     if mode not in ("pick_point", "pick_color", "capture_region", "capture_template"):

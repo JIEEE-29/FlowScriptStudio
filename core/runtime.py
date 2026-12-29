@@ -98,11 +98,13 @@ class FlowRuntime:
         ctx: dict[str, Any] = {}
         nodes = {n["id"]: n for n in graph.get("nodes", [])}
         out_map: dict[str, dict[str, str]] = defaultdict(dict)
+        edge_meta: dict[tuple[str, str], dict[str, Any]] = {}
         for e in graph.get("edges", []):
             src, dst = e.get("from"), e.get("to")
             port = e.get("fromPort", "out")
             if src in nodes and dst in nodes:
                 out_map[src][port] = dst
+                edge_meta[(src, port)] = e
 
         start_nodes = [n for n in nodes.values() if n.get("type") == "start"]
         self._emit("run_start", {"flowName": graph.get("name", "未命名流程")})
@@ -121,7 +123,8 @@ class FlowRuntime:
 
         self._log("流程开始执行（随时按 F10 可紧急停止）", level="info")
         steps_executed = 0
-        max_steps = 10000
+        max_steps = 100000
+        retry_counts: dict[str, int] = {}
 
         def exec_chain(nid: str | None) -> None:
             nonlocal steps_executed
@@ -169,7 +172,30 @@ class FlowRuntime:
                         self._log(f"[{title}] {detail}", level="info", node_id=cur)
                     self._emit("vars_update", {"vars": dict(ctx)})
                     self._emit("node_done", {"nodeId": cur, "ms": elapsed, "branch": branch})
-                    cur = outs.get(branch)
+                    nxt = outs.get(branch)
+                    if nxt == cur:
+                        edge_cfg = edge_meta.get((cur, branch), {})
+                        try:
+                            r_delay = max(0.05, float(edge_cfg.get("retryDelay", 0.5)))
+                        except (TypeError, ValueError):
+                            r_delay = 0.5
+                        try:
+                            r_max = int(float(edge_cfg.get("maxRetries", 0)))
+                        except (TypeError, ValueError):
+                            r_max = 0
+                        rc = retry_counts.get(cur, 0) + 1
+                        if r_max > 0 and rc > r_max:
+                            self._log(f"[{title}] 自循环重试已达上限 ({r_max} 次)，停止等待", level="warn", node_id=cur)
+                            retry_counts.pop(cur, None)
+                            cur = None
+                            continue
+                        retry_counts[cur] = rc
+                        limit_txt = f"/{r_max}" if r_max > 0 else ""
+                        self._log(f"[{title}] 等待 {r_delay:g}s 后进行第 {rc}{limit_txt} 次重试...", level="info", node_id=cur)
+                        actions.sleep_interruptible(r_delay, self._stop_check)
+                    else:
+                        retry_counts.pop(cur, None)
+                    cur = nxt
 
                 except actions.StopRequested:
                     raise
@@ -335,6 +361,23 @@ class FlowRuntime:
             out = actions.save_screenshot(sp, region)
             return "out", f"已保存截图 -> {out.name}"
 
+        if ntype == "check_process":
+            pname = actions.render_template(p.get("process_name", ""), ctx)
+            res = actions.check_process(
+                pname,
+                p.get("match_mode", "exact"),
+                p.get("action_if_found", "none"),
+            )
+            save_var = (p.get("save_var") or "").strip()
+            if res["exists"]:
+                if save_var:
+                    ctx[save_var] = res["pid"]
+                killed = "（已结束）" if p.get("action_if_found") == "kill" else ""
+                return "true", f"进程「{res['name']}」存在 (PID {res['pid']}, 共 {res['count']} 个){killed}"
+            if save_var:
+                ctx[save_var] = ""
+            return "false", f"未检测到进程「{pname}」"
+
         if ntype == "window_control":
             kw = actions.render_template(p.get("title_keyword", ""), ctx)
             res = actions.window_control(
@@ -363,6 +406,26 @@ class FlowRuntime:
             vn = (p.get("save_var") or "cmd_out").strip() or "cmd_out"
             ctx[vn] = res["output"]
             return "out", f"命令退出码 {res['returncode']}"
+
+        if ntype == "read_external_txt":
+            fp = actions.render_template(p.get("file_path", "输入内容.txt"), ctx)
+            pmode = p.get("parse_mode", "whole")
+            lidx = int(actions.parse_number(p.get("line_index", 1), ctx, 1))
+            strip_ws = bool(p.get("strip_whitespace", True))
+            res = actions.read_external_txt(fp, pmode, lidx, strip_ws)
+            if not res["ok"]:
+                return "false", res.get("error", f"读取外部 TXT 失败: {fp}")
+            if pmode == "kv":
+                for k, v in res["kv"].items():
+                    ctx[k] = v
+                keys_preview = ", ".join(f"{{{{{k}}}}}" for k in res["keys"][:5])
+                return "true", f"已加载 {len(res['keys'])} 个配置项: {keys_preview}"
+            vn = (p.get("var_name") or "txt_text").strip() or "txt_text"
+            ctx[vn] = res["value"]
+            val_preview = res["value"].replace("\n", " ")[:32]
+            if pmode == "line":
+                return "true", f"第 {res['index']}/{res['line_count']} 行 -> {{{{{vn}}}}}: {val_preview}"
+            return "true", f"已读取 TXT -> {{{{{vn}}}}}: {val_preview}"
 
         if ntype == "clipboard":
             mode = p.get("mode", "read")

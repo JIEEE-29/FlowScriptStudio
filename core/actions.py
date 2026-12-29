@@ -374,6 +374,139 @@ def ocr_screen(
     return {"found": bool(full_text.strip()), "text": full_text, "matched_text": full_text, "x": 0, "y": 0}
 
 
+def list_running_processes() -> list[dict[str, Any]]:
+    """Fast native Win32 process enumeration via CreateToolhelp32Snapshot (zero CMD flash)."""
+    TH32CS_SNAPPROCESS = 0x00000002
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_ulong),
+            ("cntUsage", ctypes.c_ulong),
+            ("th32ProcessID", ctypes.c_ulong),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", ctypes.c_ulong),
+            ("cntThreads", ctypes.c_ulong),
+            ("th32ParentProcessID", ctypes.c_ulong),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_ulong),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    k32 = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap in (0, -1, ctypes.c_void_p(-1).value):
+        return []
+    counts: dict[str, dict[str, Any]] = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            name = entry.szExeFile.strip()
+            pid = int(entry.th32ProcessID)
+            if name and pid > 4:
+                key = name.lower()
+                if key not in counts:
+                    counts[key] = {"name": name, "pids": [pid], "count": 1}
+                else:
+                    counts[key]["pids"].append(pid)
+                    counts[key]["count"] += 1
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return sorted(counts.values(), key=lambda x: x["name"].lower())
+
+
+def check_process(
+    process_name: str,
+    match_mode: str = "exact",
+    action_if_found: str = "none",
+) -> dict[str, Any]:
+    target = process_name.strip().lower()
+    if not target:
+        return {"exists": False, "pids": [], "name": ""}
+
+    target_exe = target if target.endswith(".exe") else f"{target}.exe"
+    matched_pids: list[int] = []
+    matched_name = ""
+
+    for proc in list_running_processes():
+        pname = proc["name"].lower()
+        hit = (pname == target or pname == target_exe) if match_mode == "exact" else (target in pname)
+        if hit:
+            matched_pids.extend(proc["pids"])
+            if not matched_name:
+                matched_name = proc["name"]
+
+    if not matched_pids:
+        return {"exists": False, "pids": [], "name": ""}
+
+    if action_if_found == "kill":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        for pid in matched_pids:
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True,
+                creationflags=creationflags,
+                timeout=10,
+            )
+
+    return {"exists": True, "pids": matched_pids, "pid": matched_pids[0], "name": matched_name, "count": len(matched_pids)}
+
+
+def read_external_txt(
+    file_path: str,
+    parse_mode: str = "whole",
+    line_index: int = 1,
+    strip_whitespace: bool = True,
+) -> dict[str, Any]:
+    """Read an external TXT file (relative paths look next to script/exe first, UTF-8/UTF-8-BOM/GBK supported)."""
+    p = resolve_path(file_path)
+    if not p.exists() or not p.is_file():
+        return {"ok": False, "error": f"未找到外部 TXT 文件: {p}", "path": str(p)}
+
+    raw_bytes = p.read_bytes()
+    text = None
+    for enc in ("utf-8-sig", "gbk", "gb18030", "utf-16"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw_bytes.decode("utf-8", errors="replace")
+
+    if parse_mode == "whole":
+        val = text.strip() if strip_whitespace else text
+        return {"ok": True, "value": val, "path": str(p), "line_count": len(text.splitlines())}
+
+    if parse_mode == "line":
+        lines = [ln.strip() if strip_whitespace else ln for ln in text.splitlines()]
+        lines = [ln for ln in lines if ln != ""] if strip_whitespace else lines
+        idx = int(line_index)
+        if idx < 1 or idx > len(lines):
+            return {"ok": False, "error": f"第 {idx} 行超出范围（共 {len(lines)} 行）", "path": str(p), "line_count": len(lines)}
+        return {"ok": True, "value": lines[idx - 1], "path": str(p), "line_count": len(lines), "index": idx}
+
+    if parse_mode == "kv":
+        kv: dict[str, str] = {}
+        for raw_ln in text.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#") or ln.startswith("//"):
+                continue
+            sep = "=" if "=" in ln else (":" if ":" in ln else ("：" if "：" in ln else None))
+            if not sep:
+                continue
+            k, v = ln.split(sep, 1)
+            k = k.strip()
+            v = v.strip() if strip_whitespace else v
+            if k:
+                kv[k] = v
+        return {"ok": bool(kv), "kv": kv, "path": str(p), "keys": list(kv.keys())}
+
+    raise ValueError(f"不支持的读取模式: {parse_mode}")
+
+
 def list_open_windows() -> list[dict[str, Any]]:
     import win32gui
 

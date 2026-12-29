@@ -34,6 +34,7 @@ def _build_graph_maps(graph: dict[str, Any]):
     nodes = {n["id"]: n for n in graph.get("nodes", [])}
     edges = graph.get("edges", [])
     out_map: dict[str, dict[str, str]] = defaultdict(dict)
+    edge_meta: dict[tuple[str, str], dict[str, Any]] = {}
     in_count: dict[str, int] = defaultdict(int)
 
     for e in edges:
@@ -42,8 +43,9 @@ def _build_graph_maps(graph: dict[str, Any]):
         dst = e.get("to")
         if src in nodes and dst in nodes:
             out_map[src][port] = dst
+            edge_meta[(src, port)] = e
             in_count[dst] += 1
-    return nodes, out_map, in_count
+    return nodes, out_map, in_count, edge_meta
 
 
 def _has_cycle(start_id: str, out_map: dict[str, dict[str, str]]) -> bool:
@@ -357,6 +359,71 @@ def _emit_helpers(used_types: set[str], flow_name: str, fail_safe: bool) -> list
             "",
         ]
 
+    if "check_process" in used_types:
+        lines += [
+            "def check_proc(name, match_mode='exact', action='none', save_var='proc_pid'):",
+            "    target = name.strip().lower()",
+            "    if not target: return False",
+            "    target_exe = target if target.endswith('.exe') else f'{target}.exe'",
+            "    class _PE32(ctypes.Structure):",
+            "        _fields_ = [('dwSize', ctypes.c_ulong), ('cntUsage', ctypes.c_ulong), ('th32ProcessID', ctypes.c_ulong), ('th32DefaultHeapID', ctypes.c_void_p), ('th32ModuleID', ctypes.c_ulong), ('cntThreads', ctypes.c_ulong), ('th32ParentProcessID', ctypes.c_ulong), ('pcPriClassBase', ctypes.c_long), ('dwFlags', ctypes.c_ulong), ('szExeFile', ctypes.c_wchar * 260)]",
+            "    k32 = ctypes.windll.kernel32",
+            "    snap = k32.CreateToolhelp32Snapshot(0x2, 0)",
+            "    pids = []",
+            "    try:",
+            "        e = _PE32(); e.dwSize = ctypes.sizeof(_PE32)",
+            "        ok = k32.Process32FirstW(snap, ctypes.byref(e))",
+            "        while ok:",
+            "            pn = e.szExeFile.strip().lower()",
+            "            hit = (pn == target or pn == target_exe) if match_mode == 'exact' else (target in pn)",
+            "            if hit and e.th32ProcessID > 4: pids.append(int(e.th32ProcessID))",
+            "            ok = k32.Process32NextW(snap, ctypes.byref(e))",
+            "    finally:",
+            "        k32.CloseHandle(snap)",
+            "    if not pids: return False",
+            "    if save_var: ctx[save_var] = pids[0]",
+            "    if action == 'kill':",
+            "        for pid in pids: subprocess.run(['taskkill', '/F', '/PID', str(pid)], capture_output=True)",
+            "    return True",
+            "",
+        ]
+
+    if "read_external_txt" in used_types:
+        lines += [
+            "def read_ext_txt(file_path, mode='whole', var_name='txt_text', line_idx=1, strip_ws=True):",
+            "    p = resolve_asset(file_path)",
+            "    if not p.exists() or not p.is_file(): return False",
+            "    raw = p.read_bytes()",
+            "    txt = None",
+            "    for enc in ('utf-8-sig', 'gbk', 'gb18030', 'utf-16'):",
+            "        try: txt = raw.decode(enc); break",
+            "        except UnicodeDecodeError: pass",
+            "    if txt is None: txt = raw.decode('utf-8', errors='replace')",
+            "    if mode == 'whole':",
+            "        ctx[var_name] = txt.strip() if strip_ws else txt",
+            "        return True",
+            "    if mode == 'line':",
+            "        ls = [l.strip() if strip_ws else l for l in txt.splitlines()]",
+            "        if strip_ws: ls = [l for l in ls if l != '']",
+            "        i = int(line_idx)",
+            "        if i < 1 or i > len(ls): return False",
+            "        ctx[var_name] = ls[i - 1]",
+            "        return True",
+            "    if mode == 'kv':",
+            "        cnt = 0",
+            "        for ln in txt.splitlines():",
+            "            s = ln.strip()",
+            "            if not s or s.startswith('#') or s.startswith('//'): continue",
+            "            sep = '=' if '=' in s else (':' if ':' in s else ('：' if '：' in s else None))",
+            "            if not sep: continue",
+            "            k, v = s.split(sep, 1)",
+            "            k = k.strip()",
+            "            if k: ctx[k] = v.strip() if strip_ws else v; cnt += 1",
+            "        return cnt > 0",
+            "    return False",
+            "",
+        ]
+
     return lines
 
 
@@ -488,6 +555,15 @@ def _emit_action_lines(node: dict[str, Any], indent: str) -> tuple[list[str], st
         ]
         return out, None
 
+    if ntype == "check_process":
+        expr = (
+            f"check_proc(tpl({_q(p.get('process_name', ''))}), "
+            f"match_mode={_q(p.get('match_mode', 'exact'))}, "
+            f"action={_q(p.get('action_if_found', 'none'))}, "
+            f"save_var={_q(p.get('save_var', 'proc_pid'))})"
+        )
+        return out, expr
+
     if ntype == "window_control":
         expr = (
             f"win_ctrl(tpl({_q(p.get('title_keyword', ''))}), action={_q(p.get('action', 'activate'))}, "
@@ -517,6 +593,16 @@ def _emit_action_lines(node: dict[str, Any], indent: str) -> tuple[list[str], st
             f"{indent}ctx[{_q(p.get('save_var', 'cmd_out'))}] = (_proc.stdout or _proc.stderr or '').strip()",
         ]
         return out, None
+
+    if ntype == "read_external_txt":
+        expr = (
+            f"read_ext_txt(tpl({_q(p.get('file_path', '输入内容.txt'))}), "
+            f"mode={_q(p.get('parse_mode', 'whole'))}, "
+            f"var_name={_q(p.get('var_name', 'txt_text'))}, "
+            f"line_idx=int(float(tpl({_q(p.get('line_index', '1'))}) or 1)), "
+            f"strip_ws={bool(p.get('strip_whitespace', True))})"
+        )
+        return out, expr
 
     if ntype == "clipboard":
         if p.get("mode", "read") == "write":
@@ -548,7 +634,7 @@ def _emit_action_lines(node: dict[str, Any], indent: str) -> tuple[list[str], st
 
 def compile_graph_to_python(graph: dict[str, Any]) -> dict[str, Any]:
     """Compile visual graph dict into standalone Python source + diagnostics."""
-    nodes, out_map, _ = _build_graph_maps(graph)
+    nodes, out_map, _, edge_meta = _build_graph_maps(graph)
     flow_name = graph.get("name", "未命名流程")
     warnings: list[str] = []
 
@@ -658,9 +744,8 @@ def compile_graph_to_python(graph: dict[str, Any]) -> dict[str, Any]:
         body_lines += [
             f"    step = {_q(start_id)}",
             "    _loops = {}",
-            "    _steps = 0",
-            "    while step and _steps < 10000:",
-            "        _steps += 1",
+            "    _retries = {}",
+            "    while step:",
         ]
         for idx, nid in enumerate(sorted(reachable)):
             node = nodes[nid]
@@ -685,10 +770,29 @@ def compile_graph_to_python(graph: dict[str, Any]) -> dict[str, Any]:
             else:
                 stmts, cond_expr = _emit_action_lines(node, "            ")
                 body_lines.extend(stmts)
+                self_ports = [p_id for p_id, dst_id in outs.items() if dst_id == nid]
                 if cond_expr is not None:
-                    body_lines.append(f"            step = {_q(outs.get('true'))} if ({cond_expr}) else {_q(outs.get('false'))}")
+                    next_expr = f"{_q(outs.get('true'))} if ({cond_expr}) else {_q(outs.get('false'))}"
                 else:
-                    body_lines.append(f"            step = {_q(outs.get('out'))}")
+                    next_expr = _q(outs.get("out"))
+                if self_ports:
+                    se = edge_meta.get((nid, self_ports[0]), {})
+                    r_delay = max(0.05, _num(se.get("retryDelay"), 0.5))
+                    r_max = int(_num(se.get("maxRetries"), 0))
+                    body_lines.append(f"            _next = {next_expr}")
+                    body_lines.append("            if _next == step:")
+                    if r_max > 0:
+                        body_lines.append(f"                _rc = _retries.get({_q(nid)}, 0) + 1")
+                        body_lines.append(f"                if _rc > {r_max}:")
+                        body_lines.append(f'                    print("[停止] 节点自循环重试已达上限 ({r_max} 次)")')
+                        body_lines.append("                    break")
+                        body_lines.append(f"                _retries[{_q(nid)}] = _rc")
+                    body_lines.append(f"                time.sleep({r_delay})")
+                    body_lines.append("            else:")
+                    body_lines.append(f"                _retries.pop({_q(nid)}, None)")
+                    body_lines.append("            step = _next")
+                else:
+                    body_lines.append(f"            step = {next_expr}")
         body_lines += [
             "        else:",
             "            break",

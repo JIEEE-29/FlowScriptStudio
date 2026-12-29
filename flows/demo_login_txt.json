@@ -1,0 +1,90 @@
+{
+  "name": "示例_进程检测+外部TXT+自循环等待",
+  "nodes": [
+    {
+      "id": "start_1",
+      "type": "start",
+      "label": "开始",
+      "x": 64,
+      "y": 168,
+      "params": {
+        "delay_before": 0.3,
+        "fail_safe": true,
+        "note": "检查进程 -> 读取外部 TXT 账号配置 -> 自循环等待目标文字出现后输入"
+      }
+    },
+    {
+      "id": "proc_1",
+      "type": "check_process",
+      "label": "检查目标进程",
+      "x": 336,
+      "y": 168,
+      "params": {
+        "process_name": "notepad.exe",
+        "match_mode": "exact",
+        "action_if_found": "none",
+        "save_var": "proc_pid"
+      }
+    },
+    {
+      "id": "launch_1",
+      "type": "launch_app",
+      "label": "未运行则启动",
+      "x": 608,
+      "y": 328,
+      "params": {
+        "target": "notepad.exe",
+        "args": "",
+        "wait_seconds": 1.2
+      }
+    },
+    {
+      "id": "txt_1",
+      "type": "read_external_txt",
+      "label": "读取外部 TXT",
+      "x": 608,
+      "y": 104,
+      "params": {
+        "file_path": "输入内容.txt",
+        "parse_mode": "whole",
+        "var_name": "txt_text",
+        "line_index": "1",
+        "strip_whitespace": true
+      }
+    },
+    {
+      "id": "ocr_1",
+      "type": "ocr_screen",
+      "label": "循环查找文字",
+      "x": 888,
+      "y": 104,
+      "params": {
+        "region": "",
+        "target_text": "无标题",
+        "click_if_found": true,
+        "save_var": "ocr_text"
+      }
+    },
+    {
+      "id": "type_1",
+      "type": "type_text",
+      "label": "填入 TXT 内容",
+      "x": 1168,
+      "y": 104,
+      "params": {
+        "text": "{{txt_text}}",
+        "mode": "paste",
+        "press_enter": true
+      }
+    }
+  ],
+  "edges": [
+    { "id": "ed1", "from": "start_1", "fromPort": "out", "to": "proc_1", "toPort": "in" },
+    { "id": "ed2", "from": "proc_1", "fromPort": "true", "to": "txt_1", "toPort": "in" },
+    { "id": "ed3", "from": "proc_1", "fromPort": "false", "to": "launch_1", "toPort": "in" },
+    { "id": "ed4", "from": "launch_1", "fromPort": "out", "to": "txt_1", "toPort": "in" },
+    { "id": "ed5", "from": "txt_1", "fromPort": "true", "to": "ocr_1", "toPort": "in" },
+    { "id": "ed6", "from": "ocr_1", "fromPort": "false", "to": "ocr_1", "toPort": "in", "retryDelay": 2, "maxRetries": 0 },
+    { "id": "ed7", "from": "ocr_1", "fromPort": "true", "to": "type_1", "toPort": "in" }
+  ]
+}

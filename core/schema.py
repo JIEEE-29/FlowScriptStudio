@@ -217,11 +217,11 @@ NODE_SCHEMAS = {
         "title": "输入文本",
         "category": "input",
         "icon": "type",
-        "description": "在当前焦点输入文本，默认剪贴板粘贴完美支持中文",
+        "description": "在当前焦点输入文本，支持用 {{变量}} 填入外部 TXT 读取的内容",
         "inputs": [{"id": "in", "label": "触发"}],
         "outputs": [{"id": "out", "label": "下一步", "kind": "exec"}],
         "fields": [
-            {"key": "text", "label": "文本内容（支持 {{变量}}）", "type": "textarea", "default": "你好，FlowScript Studio！"},
+            {"key": "text", "label": "文本内容（支持 {{txt_text}} / {{变量}}）", "type": "textarea", "default": "你好，FlowScript Studio！"},
             {"key": "mode", "label": "输入方式", "type": "select", "default": "paste", "options": [
                 {"value": "paste", "label": "剪贴板粘贴（支持中文与符号）"},
                 {"value": "type", "label": "模拟键盘逐字敲击（仅英文）"},
@@ -315,6 +315,31 @@ NODE_SCHEMAS = {
         ],
     },
     # ---- 窗口与系统 ----
+    "check_process": {
+        "type": "check_process",
+        "title": "判断进程是否存在",
+        "category": "window",
+        "icon": "cpu",
+        "description": "检测指定 Windows 进程是否正在运行，支持存在/不存在分支及可选结束进程",
+        "inputs": [{"id": "in", "label": "触发"}],
+        "outputs": [
+            {"id": "true", "label": "存在", "kind": "true"},
+            {"id": "false", "label": "不存在", "kind": "false"},
+        ],
+        "tools": [{"action": "pick_process", "label": "选择当前运行进程"}],
+        "fields": [
+            {"key": "process_name", "label": "进程名称（如 notepad.exe 或 WeChat）", "type": "text", "default": "notepad.exe", "placeholder": "不区分大小写，可省略 .exe"},
+            {"key": "match_mode", "label": "匹配方式", "type": "select", "default": "exact", "options": [
+                {"value": "exact", "label": "精确匹配进程名（自动兼容 .exe）"},
+                {"value": "contains", "label": "包含关键词匹配"},
+            ]},
+            {"key": "action_if_found", "label": "存在时附加动作", "type": "select", "default": "none", "options": [
+                {"value": "none", "label": "仅判断（不操作进程）"},
+                {"value": "kill", "label": "结束该进程 (taskkill)"},
+            ]},
+            {"key": "save_var", "label": "进程 PID 存入变量（可选）", "type": "text", "default": "proc_pid"},
+        ],
+    },
     "window_control": {
         "type": "window_control",
         "title": "控制窗口",
@@ -372,6 +397,33 @@ NODE_SCHEMAS = {
         ],
     },
     # ---- 办公与数据 ----
+    "read_external_txt": {
+        "type": "read_external_txt",
+        "title": "读取外部 TXT",
+        "category": "data",
+        "icon": "file-input",
+        "description": "读取脚本外部的 TXT 文件内容到变量，支持整篇、按行（配循环批量填）或 键=值 配置",
+        "inputs": [{"id": "in", "label": "触发"}],
+        "outputs": [
+            {"id": "true", "label": "读取成功", "kind": "true"},
+            {"id": "false", "label": "不存在/已读完", "kind": "false"},
+        ],
+        "tools": [
+            {"action": "pick_txt_file", "label": "选择 TXT 文件"},
+            {"action": "open_txt_file", "label": "用记事本打开编辑"},
+        ],
+        "fields": [
+            {"key": "file_path", "label": "TXT 文件路径（放同目录直接写文件名）", "type": "text", "default": "输入内容.txt", "placeholder": "例如 输入内容.txt 或 C:\\Users\\...\\账号.txt"},
+            {"key": "parse_mode", "label": "读取模式", "type": "select", "default": "whole", "options": [
+                {"value": "whole", "label": "整篇读取 -> {{变量}}（TXT写啥填啥）"},
+                {"value": "line", "label": "按行读取（配合循环 {{loop_i}} 逐行填）"},
+                {"value": "kv", "label": "键值对配置（每行 键=值 自动生成 {{键}}）"},
+            ]},
+            {"key": "var_name", "label": "存入变量名（整篇/按行模式生效）", "type": "text", "default": "txt_text"},
+            {"key": "line_index", "label": "读取第几行（按行模式，从1开始，支持 {{loop_i}}）", "type": "text", "default": "{{loop_i}}"},
+            {"key": "strip_whitespace", "label": "自动去除首尾空白/换行", "type": "boolean", "default": True},
+        ],
+    },
     "clipboard": {
         "type": "clipboard",
         "title": "剪贴板读写",

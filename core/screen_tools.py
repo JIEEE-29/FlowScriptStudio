@@ -225,6 +225,27 @@ def run_region_or_template_capture(save_dir: str | None = None) -> dict:
     return result
 
 
+def run_pick_txt_file(initial_dir: str | None = None) -> dict:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        path = filedialog.askopenfilename(
+            parent=root,
+            title="选择外部 TXT 文本或配置文件",
+            initialdir=initial_dir or None,
+            filetypes=[("文本 / 配置文件", "*.txt *.csv *.ini *.conf"), ("所有文件", "*.*")],
+        )
+    finally:
+        root.destroy()
+    if not path:
+        return {"cancelled": True}
+    return {"cancelled": False, "path": path}
+
+
 def run_cli(argv: list[str]) -> None:
     _enable_dpi_awareness()
     out_file: str | None = None
@@ -251,6 +272,9 @@ def run_cli(argv: list[str]) -> None:
         elif mode == "capture_template":
             out_dir = positional[1] if len(positional) > 1 else "assets/templates"
             res = run_region_or_template_capture(save_dir=out_dir)
+        elif mode == "pick_txt":
+            init_dir = positional[1] if len(positional) > 1 else None
+            res = run_pick_txt_file(initial_dir=init_dir)
         else:
             res = {"cancelled": True, "error": f"unknown mode: {mode}"}
 

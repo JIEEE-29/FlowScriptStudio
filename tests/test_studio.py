@@ -144,10 +144,85 @@ def test_vision_and_system_imports() -> None:
     print("[PASS] All Windows 1A+1B native packages import cleanly")
 
 
+def test_self_loop_compile() -> None:
+    graph = {
+        "name": "test_self_loop",
+        "nodes": [
+            {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+            {"id": "ocr", "type": "ocr_screen", "label": "找登录", "params": {"region": "0,0,100,100", "target_text": "登录", "click_if_found": True, "save_var": "ocr_text"}},
+            {"id": "ok", "type": "log", "label": "已登录", "params": {"message": "found", "level": "success"}},
+        ],
+        "edges": [
+            {"id": "e1", "from": "s", "fromPort": "out", "to": "ocr", "toPort": "in"},
+            {"id": "e2", "from": "ocr", "fromPort": "true", "to": "ok", "toPort": "in"},
+            {"id": "e3", "from": "ocr", "fromPort": "false", "to": "ocr", "toPort": "in", "retryDelay": 2.5, "maxRetries": 5},
+        ],
+    }
+    res = compile_graph_to_python(graph)
+    assert res["ok"], res
+    assert res["mode"] == "state_machine"
+    assert "time.sleep(2.5)" in res["code"]
+    assert "_rc > 5" in res["code"]
+    print("[PASS] Self-loop compiled cleanly with custom retryDelay=2.5s and maxRetries=5")
+
+
+def test_process_and_external_txt() -> None:
+    client = app.test_client()
+    procs = client.get("/api/processes").get_json()
+    assert procs["ok"] and len(procs["processes"]) > 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1) Whole TXT + GBK/UTF-8 + KV TXT + Process check compiled & executed
+        kv_txt = Path(tmp) / "account.txt"
+        kv_txt.write_text("# comment\n账号=alice_88\n密码=pass_99\n", encoding="utf-8-sig")
+        lines_txt = Path(tmp) / "lines.txt"
+        lines_txt.write_text("第一行内容\n第二行内容\n", encoding="gbk")
+        out_txt = Path(tmp) / "verify.txt"
+
+        graph = {
+            "name": "test_proc_and_txt",
+            "nodes": [
+                {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+                {"id": "p", "type": "check_process", "label": "CheckPython", "params": {"process_name": "python.exe", "match_mode": "exact", "action_if_found": "none", "save_var": "py_pid"}},
+                {"id": "kv", "type": "read_external_txt", "label": "LoadKV", "params": {"file_path": str(kv_txt), "parse_mode": "kv", "var_name": "txt_text", "line_index": "1", "strip_whitespace": True}},
+                {"id": "ln", "type": "read_external_txt", "label": "LoadLine2", "params": {"file_path": str(lines_txt), "parse_mode": "line", "var_name": "line2", "line_index": "2", "strip_whitespace": True}},
+                {"id": "w", "type": "file_rw", "label": "Save", "params": {"mode": "write", "file_path": str(out_txt), "content": "{{账号}}|{{密码}}|{{line2}}|{{py_pid}}"}},
+            ],
+            "edges": [
+                {"id": "e1", "from": "s", "fromPort": "out", "to": "p", "toPort": "in"},
+                {"id": "e2", "from": "p", "fromPort": "true", "to": "kv", "toPort": "in"},
+                {"id": "e3", "from": "kv", "fromPort": "true", "to": "ln", "toPort": "in"},
+                {"id": "e4", "from": "ln", "fromPort": "true", "to": "w", "toPort": "in"},
+            ],
+        }
+        res = compile_graph_to_python(graph)
+        assert res["ok"], res
+        script = Path(tmp) / "proc_txt.py"
+        script.write_text(res["code"], encoding="utf-8")
+        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, proc.stderr
+        got = out_txt.read_text(encoding="utf-8").strip()
+        assert got.startswith("alice_88|pass_99|第二行内容|"), f"Unexpected compiled output: {got}"
+
+        # Also test via live FlowRuntime
+        out_txt.unlink()
+        r = client.post("/api/run", json=graph)
+        assert r.status_code == 200 and r.get_json()["ok"]
+        for _ in range(40):
+            if not client.get("/api/status").get_json()["running"]:
+                break
+            time.sleep(0.05)
+        got2 = out_txt.read_text(encoding="utf-8").strip()
+        assert got2.startswith("alice_88|pass_99|第二行内容|"), f"Unexpected live runtime output: {got2}"
+        print(f"[PASS] check_process + read_external_txt (KV + GBK Line) verified -> {got2}")
+
+
 if __name__ == "__main__":
     test_vision_and_system_imports()
     test_compile_demo_flows()
     test_compile_and_execute_diamond_and_loop()
     test_compile_and_execute_cyclic_state_machine()
+    test_self_loop_compile()
+    test_process_and_external_txt()
     test_flask_api_and_live_runtime()
     print("\nALL TESTS PASSED!")
