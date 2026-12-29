@@ -420,6 +420,13 @@
         return `${p.left || "?"} ${p.operator || "=="} ${p.right || ""}`;
       case "loop_count":
         return `重复 ${p.count || 1} 次 · 变量 {{${p.index_var || "loop_i"}}}`;
+      case "loop_while":
+        if (p.operator === "always") {
+          return `一直循环 (while True) · 间隔 ${p.interval ?? 0.3}s`;
+        }
+        return `当 ${p.left || "?"} ${p.operator || "<="} ${p.right || ""} 时循环`;
+      case "break_loop":
+        return p.reason || "立即跳出当前 For / While 循环";
       case "log":
         return p.message || "空日志";
       case "mouse_move":

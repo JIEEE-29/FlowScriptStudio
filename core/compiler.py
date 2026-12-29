@@ -90,8 +90,8 @@ def _compute_ipdom(reachable: set[str], nodes: dict[str, Any], out_map: dict[str
         ntype = nodes[nid]["type"]
         outs = out_map.get(nid, {})
         targets: set[str] = set()
-        if ntype == "loop_count":
-            # A count loop always finishes and continues to its 'done' edge (or exits)
+        if ntype in ("loop_count", "loop_while"):
+            # A loop always finishes and continues to its 'done' edge (or exits)
             targets.add(outs["done"] if "done" in outs else EXIT)
         else:
             schema_outs = NODE_SCHEMAS.get(ntype, {}).get("outputs", [])
@@ -197,7 +197,7 @@ def _emit_helpers(used_types: set[str], flow_name: str, fail_safe: bool) -> list
         "",
     ]
 
-    if "if_condition" in used_types:
+    if used_types & {"if_condition", "loop_while"}:
         lines += [
             "def eval_cond(left_raw, op, right_raw):",
             "    l, r = tpl(left_raw), tpl(right_raw)",
@@ -702,6 +702,46 @@ def compile_graph_to_python(graph: dict[str, Any]) -> dict[str, Any]:
                     emit_chain(outs["done"], indent, stop_at=stop_at, depth=depth + 1)
                 return
 
+            if ntype == "loop_while":
+                p = node.get("params", {})
+                op = p.get("operator", "<=")
+                left_v = p.get("left", "")
+                right_v = p.get("right", "")
+                idx_var = p.get("index_var", "while_i") or "while_i"
+                interval = _num(p.get("interval"), 0.3)
+                max_iter = int(_num(p.get("max_iterations"), 0))
+                title = node.get("label") or "条件循环 (While)"
+                cond_code = "True" if op == "always" else f"eval_cond({_q(left_v)}, {_q(op)}, {_q(right_v)})"
+                body_lines.append(f"{indent}# [{title}]")
+                body_lines.append(f"{indent}_w_cnt = 0")
+                body_lines.append(f"{indent}ctx.setdefault({_q(idx_var)}, 1)")
+                body_lines.append(f"{indent}while {cond_code}:")
+                body_lines.append(f"{indent}    _w_cnt += 1")
+                if max_iter > 0:
+                    body_lines.append(f"{indent}    if _w_cnt > {max_iter}:")
+                    body_lines.append(f"{indent}        break")
+                body_lines.append(f"{indent}    ctx[{_q(idx_var)}] = _w_cnt")
+                before_len = len(body_lines)
+                if "body" in outs:
+                    emit_chain(outs["body"], indent + "    ", stop_at=stop_at, depth=depth + 1)
+                if len(body_lines) == before_len and interval <= 0:
+                    body_lines.append(f"{indent}    pass")
+                if interval > 0:
+                    body_lines.append(f"{indent}    time.sleep({interval})")
+                if "done" in outs:
+                    emit_chain(outs["done"], indent, stop_at=stop_at, depth=depth + 1)
+                return
+
+            if ntype == "break_loop":
+                p = node.get("params", {})
+                reason = (p.get("reason") or "").strip()
+                title = node.get("label") or "跳出循环"
+                body_lines.append(f"{indent}# [{title}]")
+                if reason:
+                    body_lines.append(f'{indent}print(f"[INFO] {{tpl({_q(reason)})}}")')
+                body_lines.append(f"{indent}break")
+                return
+
             stmts, cond_expr = _emit_action_lines(node, indent)
             body_lines.extend(stmts)
 
@@ -745,6 +785,7 @@ def compile_graph_to_python(graph: dict[str, Any]) -> dict[str, Any]:
             f"    step = {_q(start_id)}",
             "    _loops = {}",
             "    _retries = {}",
+            "    _stack = []",
             "    while step:",
         ]
         for idx, nid in enumerate(sorted(reachable)):
@@ -757,15 +798,60 @@ def compile_graph_to_python(graph: dict[str, Any]) -> dict[str, Any]:
                 p = node.get("params", {})
                 idx_var = p.get("index_var", "loop_i") or "loop_i"
                 cnt_expr = p.get("count", "3")
+                interval = _num(p.get("interval"), 0.2)
                 body_lines += [
                     f"            _cur = _loops.get({_q(nid)}, 0) + 1",
                     f"            if _cur <= int(float(tpl({_q(cnt_expr)}) or 0)):",
                     f"                _loops[{_q(nid)}] = _cur",
                     f"                ctx[{_q(idx_var)}] = _cur",
+                ]
+                if interval > 0:
+                    body_lines.append(f"                if _cur > 1: time.sleep({interval})")
+                body_lines += [
+                    f"                _stack.append(({_q(nid)}, {_q(outs.get('done'))}))",
                     f"                step = {_q(outs.get('body'))}",
                     "            else:",
                     f"                _loops.pop({_q(nid)}, None)",
                     f"                step = {_q(outs.get('done'))}",
+                ]
+            elif ntype == "loop_while":
+                p = node.get("params", {})
+                op = p.get("operator", "<=")
+                left_v = p.get("left", "")
+                right_v = p.get("right", "")
+                idx_var = p.get("index_var", "while_i") or "while_i"
+                interval = _num(p.get("interval"), 0.3)
+                max_iter = int(_num(p.get("max_iterations"), 0))
+                cond_code = "True" if op == "always" else f"eval_cond({_q(left_v)}, {_q(op)}, {_q(right_v)})"
+                body_lines += [
+                    f"            ctx.setdefault({_q(idx_var)}, 1)",
+                    f"            _cur = _loops.get({_q(nid)}, 0) + 1",
+                    f"            _ok = ({cond_code})" + (f" and (_cur <= {max_iter})" if max_iter > 0 else ""),
+                    "            if _ok:",
+                    f"                _loops[{_q(nid)}] = _cur",
+                    f"                ctx[{_q(idx_var)}] = _cur",
+                ]
+                if interval > 0:
+                    body_lines.append(f"                if _cur > 1: time.sleep({interval})")
+                body_lines += [
+                    f"                _stack.append(({_q(nid)}, {_q(outs.get('done'))}))",
+                    f"                step = {_q(outs.get('body'))}",
+                    "            else:",
+                    f"                _loops.pop({_q(nid)}, None)",
+                    f"                step = {_q(outs.get('done'))}",
+                ]
+            elif ntype == "break_loop":
+                p = node.get("params", {})
+                reason = (p.get("reason") or "").strip()
+                if reason:
+                    body_lines.append(f'            print(f"[INFO] {{tpl({_q(reason)})}}")')
+                body_lines += [
+                    "            if _stack:",
+                    "                _lid, _done = _stack.pop()",
+                    "                _loops.pop(_lid, None)",
+                    "                step = _done",
+                    "            else:",
+                    "                step = ''",
                 ]
             else:
                 stmts, cond_expr = _emit_action_lines(node, "            ")
@@ -796,6 +882,8 @@ def compile_graph_to_python(graph: dict[str, Any]) -> dict[str, Any]:
         body_lines += [
             "        else:",
             "            break",
+            "        if not step and _stack:",
+            "            step, _ = _stack.pop()",
         ]
 
     footer = [

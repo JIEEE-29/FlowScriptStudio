@@ -217,6 +217,51 @@ def test_process_and_external_txt() -> None:
         print(f"[PASS] check_process + read_external_txt (KV + GBK Line) verified -> {got2}")
 
 
+def test_while_and_break_loop() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out_txt = str(Path(tmp) / "while_out.txt")
+        graph = {
+            "name": "test_while_break",
+            "nodes": [
+                {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+                {"id": "v0", "type": "set_var", "label": "Init", "params": {"var_name": "cnt", "value_type": "number", "value": "0"}},
+                {"id": "wl", "type": "loop_while", "label": "WhileAlways", "params": {"operator": "always", "left": "", "right": "", "index_var": "while_i", "interval": 0, "max_iterations": 20}},
+                {"id": "inc", "type": "set_var", "label": "Inc", "params": {"var_name": "cnt", "value_type": "expr", "value": "int(ctx['cnt']) + 1"}},
+                {"id": "chk", "type": "if_condition", "label": "StopAt4", "params": {"left": "{{cnt}}", "operator": ">=", "right": "4"}},
+                {"id": "brk", "type": "break_loop", "label": "Break", "params": {"reason": "reached 4"}},
+                {"id": "done", "type": "file_rw", "label": "Write", "params": {"mode": "write", "file_path": out_txt, "content": "WHILE={{cnt}}"}},
+            ],
+            "edges": [
+                {"id": "e1", "from": "s", "fromPort": "out", "to": "v0", "toPort": "in"},
+                {"id": "e2", "from": "v0", "fromPort": "out", "to": "wl", "toPort": "in"},
+                {"id": "e3", "from": "wl", "fromPort": "body", "to": "inc", "toPort": "in"},
+                {"id": "e4", "from": "inc", "fromPort": "out", "to": "chk", "toPort": "in"},
+                {"id": "e5", "from": "chk", "fromPort": "true", "to": "brk", "toPort": "in"},
+                {"id": "e6", "from": "wl", "fromPort": "done", "to": "done", "toPort": "in"},
+            ],
+        }
+        res = compile_graph_to_python(graph)
+        assert res["ok"], res
+        assert "while True:" in res["code"] and "break" in res["code"]
+        script = Path(tmp) / "while_compiled.py"
+        script.write_text(res["code"], encoding="utf-8")
+        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, proc.stderr
+        assert Path(out_txt).read_text(encoding="utf-8").strip() == "WHILE=4"
+
+        # Verify live runtime too
+        Path(out_txt).unlink()
+        client = app.test_client()
+        r = client.post("/api/run", json=graph)
+        assert r.status_code == 200 and r.get_json()["ok"]
+        for _ in range(40):
+            if not client.get("/api/status").get_json()["running"]:
+                break
+            time.sleep(0.05)
+        assert Path(out_txt).read_text(encoding="utf-8").strip() == "WHILE=4"
+        print("[PASS] loop_while (while True) + break_loop verified in compiler & runtime -> WHILE=4")
+
+
 if __name__ == "__main__":
     test_vision_and_system_imports()
     test_compile_demo_flows()
@@ -224,5 +269,6 @@ if __name__ == "__main__":
     test_compile_and_execute_cyclic_state_machine()
     test_self_loop_compile()
     test_process_and_external_txt()
+    test_while_and_break_loop()
     test_flask_api_and_live_runtime()
     print("\nALL TESTS PASSED!")

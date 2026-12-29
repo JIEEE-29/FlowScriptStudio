@@ -13,6 +13,10 @@ from core import actions
 from core.schema import NODE_SCHEMAS
 
 
+class _BreakLoop(Exception):
+    """Internal control-flow signal raised by break_loop node."""
+
+
 class FlowRuntime:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -158,13 +162,56 @@ class FlowRuntime:
                             ctx[idx_var] = i
                             self._emit("vars_update", {"vars": dict(ctx)})
                             if "body" in outs:
-                                exec_chain(outs["body"])
+                                try:
+                                    exec_chain(outs["body"])
+                                except _BreakLoop:
+                                    break
                             if interval > 0 and i < cnt:
                                 actions.sleep_interruptible(interval, self._stop_check)
                         elapsed = int((time.perf_counter() - t0) * 1000)
                         self._emit("node_done", {"nodeId": cur, "ms": elapsed, "branch": "done"})
                         cur = outs.get("done")
                         continue
+
+                    if ntype == "loop_while":
+                        op = p.get("operator", "<=")
+                        left_raw = p.get("left", "")
+                        right_raw = p.get("right", "")
+                        idx_var = (p.get("index_var") or "while_i").strip() or "while_i"
+                        interval = actions.parse_number(p.get("interval", 0.3), ctx, 0.3)
+                        max_iter = int(actions.parse_number(p.get("max_iterations", 0), ctx, 0))
+                        ctx.setdefault(idx_var, 1)
+                        rounds = 0
+                        while True:
+                            actions.check_stop(self._stop_check)
+                            cond_ok = True if op == "always" else actions.evaluate_condition(left_raw, op, right_raw, ctx)
+                            if not cond_ok:
+                                break
+                            rounds += 1
+                            if max_iter > 0 and rounds > max_iter:
+                                self._log(f"[{title}] 达到最大循环上限 ({max_iter} 次)，结束循环", level="warn", node_id=cur)
+                                break
+                            ctx[idx_var] = rounds
+                            self._emit("vars_update", {"vars": dict(ctx)})
+                            if "body" in outs:
+                                try:
+                                    exec_chain(outs["body"])
+                                except _BreakLoop:
+                                    break
+                            if interval > 0:
+                                actions.sleep_interruptible(interval, self._stop_check)
+                        elapsed = int((time.perf_counter() - t0) * 1000)
+                        self._log(f"[{title}] 共执行 {rounds} 轮", level="info", node_id=cur)
+                        self._emit("node_done", {"nodeId": cur, "ms": elapsed, "branch": "done"})
+                        cur = outs.get("done")
+                        continue
+
+                    if ntype == "break_loop":
+                        reason = actions.render_template(p.get("reason", ""), ctx).strip()
+                        elapsed = int((time.perf_counter() - t0) * 1000)
+                        self._log(f"[{title}] {reason or '跳出当前循环'}", level="info", node_id=cur)
+                        self._emit("node_done", {"nodeId": cur, "ms": elapsed, "branch": "out"})
+                        raise _BreakLoop()
 
                     branch, detail = self._execute_single_node(node, ctx)
                     elapsed = int((time.perf_counter() - t0) * 1000)
@@ -197,7 +244,7 @@ class FlowRuntime:
                         retry_counts.pop(cur, None)
                     cur = nxt
 
-                except actions.StopRequested:
+                except (actions.StopRequested, _BreakLoop):
                     raise
                 except Exception as exc:
                     self._emit("node_error", {"nodeId": cur, "error": str(exc)})
@@ -207,6 +254,9 @@ class FlowRuntime:
         try:
             exec_chain(start_node["id"])
             self._log(f"流程执行完成（共执行 {steps_executed} 个节点）", level="success")
+            self._finish("completed")
+        except _BreakLoop:
+            self._log("流程通过跳出循环提前结束", level="info")
             self._finish("completed")
         except actions.StopRequested:
             self._log("流程已停止", level="warn")
