@@ -23,9 +23,11 @@ def ensure_dpi_aware() -> None:
             pass
 
 
+from core.paths import APP_DIR
+
 ensure_dpi_aware()
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+BASE_DIR = APP_DIR
 _OCR_ENGINE = None
 
 
@@ -499,7 +501,7 @@ def file_rw(mode: str, file_path: str, content: str = "") -> str:
     if mode == "read":
         if not p.exists():
             raise FileNotFoundError(f"文件不存在: {p}")
-        return p.read_text(encoding="utf-8")
+        return p.read_text(encoding="utf-8-sig")
     p.parent.mkdir(parents=True, exist_ok=True)
     if mode == "write":
         p.write_text(content, encoding="utf-8")

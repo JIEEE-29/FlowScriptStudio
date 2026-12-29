@@ -225,24 +225,47 @@ def run_region_or_template_capture(save_dir: str | None = None) -> dict:
     return result
 
 
-def main() -> None:
+def run_cli(argv: list[str]) -> None:
     _enable_dpi_awareness()
-    if len(sys.argv) < 2:
-        print(json.dumps({"cancelled": True, "error": "missing mode"}))
-        return
-    mode = sys.argv[1]
-    if mode == "pick_point":
-        res = run_point_or_color_picker(with_color=False)
-    elif mode == "pick_color":
-        res = run_point_or_color_picker(with_color=True)
-    elif mode == "capture_region":
-        res = run_region_or_template_capture(save_dir=None)
-    elif mode == "capture_template":
-        out_dir = sys.argv[2] if len(sys.argv) > 2 else "assets/templates"
-        res = run_region_or_template_capture(save_dir=out_dir)
+    out_file: str | None = None
+    positional: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--out-file" and i + 1 < len(argv):
+            out_file = argv[i + 1]
+            i += 2
+        else:
+            positional.append(argv[i])
+            i += 1
+
+    if not positional:
+        res = {"cancelled": True, "error": "missing mode"}
     else:
-        res = {"cancelled": True, "error": f"unknown mode: {mode}"}
-    print(json.dumps(res, ensure_ascii=False))
+        mode = positional[0]
+        if mode == "pick_point":
+            res = run_point_or_color_picker(with_color=False)
+        elif mode == "pick_color":
+            res = run_point_or_color_picker(with_color=True)
+        elif mode == "capture_region":
+            res = run_region_or_template_capture(save_dir=None)
+        elif mode == "capture_template":
+            out_dir = positional[1] if len(positional) > 1 else "assets/templates"
+            res = run_region_or_template_capture(save_dir=out_dir)
+        else:
+            res = {"cancelled": True, "error": f"unknown mode: {mode}"}
+
+    payload = json.dumps(res, ensure_ascii=False)
+    if out_file:
+        Path(out_file).write_text(payload, encoding="utf-8")
+    if sys.stdout is not None:
+        try:
+            print(payload)
+        except Exception:
+            pass
+
+
+def main() -> None:
+    run_cli(sys.argv[1:])
 
 
 if __name__ == "__main__":

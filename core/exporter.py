@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 from core.compiler import compile_graph_to_python
+from core.paths import APP_DIR, EXPORTS_DIR, IS_FROZEN, TEMPLATES_DIR
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-EXPORTS_DIR = BASE_DIR / "exports"
+BASE_DIR = APP_DIR
 
 
 def _safe_stem(name: str) -> str:
@@ -36,6 +38,19 @@ def export_python_script(graph: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _find_python_with_pyinstaller() -> str | None:
+    if not IS_FROZEN:
+        return sys.executable
+    py = shutil.which("python")
+    if not py:
+        return None
+    try:
+        chk = subprocess.run([py, "-c", "import PyInstaller"], capture_output=True, timeout=10)
+        return py if chk.returncode == 0 else None
+    except Exception:
+        return None
+
+
 def build_standalone_exe(graph: dict[str, Any]) -> dict[str, Any]:
     exp = export_python_script(graph)
     if not exp["ok"]:
@@ -43,10 +58,29 @@ def build_standalone_exe(graph: dict[str, Any]) -> dict[str, Any]:
 
     py_path = Path(exp["path"])
     stem = py_path.stem
-    build_dir = BASE_DIR / "build" / stem
 
+    py_exe = _find_python_with_pyinstaller()
+    if not py_exe:
+        # In portable mode on a PC without Python/PyInstaller, export a 1-click runner using FlowScriptStudio.exe --run-flow
+        flow_json = EXPORTS_DIR / f"{stem}.flow.json"
+        flow_json.write_text(json.dumps(graph, ensure_ascii=False, indent=2), encoding="utf-8")
+        runner_bat = EXPORTS_DIR / f"运行_{stem}.bat"
+        runner_bat.write_text(
+            f'@echo off\r\ncd /d "{APP_DIR}"\r\nstart "" "{sys.executable}" --run-flow "{flow_json}"\r\n',
+            encoding="gbk",
+            errors="ignore",
+        )
+        return {
+            "ok": True,
+            "path": str(runner_bat),
+            "filename": runner_bat.name,
+            "py_path": str(py_path),
+            "note": "绿色版已生成一键双击启动脚本（本机未装 Python/PyInstaller）",
+        }
+
+    build_dir = BASE_DIR / "build" / stem
     cmd = [
-        sys.executable,
+        py_exe,
         "-m",
         "PyInstaller",
         "--noconfirm",
@@ -61,13 +95,12 @@ def build_standalone_exe(graph: dict[str, Any]) -> dict[str, Any]:
         stem,
         str(py_path),
     ]
-    # Include templates directory if flow references any templates
-    templates_dir = BASE_DIR / "assets" / "templates"
-    if templates_dir.exists() and any(templates_dir.iterdir()):
-        cmd.extend(["--add-data", f"{templates_dir};assets/templates"])
+    if TEMPLATES_DIR.exists() and any(TEMPLATES_DIR.iterdir()):
+        cmd.extend(["--add-data", f"{TEMPLATES_DIR};assets/templates"])
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_FROZEN else 0
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, creationflags=creationflags)
     except Exception as exc:
         return {"ok": False, "error": f"PyInstaller 调用失败: {exc}"}
 

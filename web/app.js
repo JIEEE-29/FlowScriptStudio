@@ -1225,7 +1225,7 @@
         state.graph.name = elFlowName.value.trim() || "未命名流程";
         const res = await api("/api/export/exe", { method: "POST", body: JSON.stringify(state.graph) });
         if (res.ok) {
-          toast(`打包完成: exports/${res.filename}`, "ok");
+          toast(res.note ? `${res.note}: exports/${res.filename}` : `打包完成: exports/${res.filename}`, "ok");
         } else {
           toast(res.error || "打包失败", "err");
         }

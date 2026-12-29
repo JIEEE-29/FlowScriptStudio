@@ -20,18 +20,20 @@
 
 ## 快速启动
 
-1. 安装依赖（Python 3.10+）：
+### 方式一：Win10/11 免安装绿色便携版（推荐，无需装 Python）
+1. 在本仓库右侧 **Releases** 下载 `FlowScriptStudio_Win10_Portable.zip` 并解压到任意目录；
+2. 直接双击 `FlowScriptStudio.exe` 打开编辑器（也可双击 `创建桌面快捷方式.bat` 一键发送到桌面）；
+3. 命令行静默运行单个流程：`FlowScriptStudio.exe --run-flow flows\demo_notepad.json`。
+
+### 方式二：源码运行 / 自行重新打包
+1. 双击 `setup_windows.bat` 自动创建虚拟环境、安装依赖并添加桌面快捷方式；
+2. 或手动执行：
    ```powershell
    python -m venv .venv
    .\.venv\Scripts\pip.exe install -r requirements.txt
+   .\.venv\Scripts\python.exe app.py
    ```
-2. 启动桌面窗口：
-   - 双击 `launch_desktop.vbs`（无黑框静默启动原生桌面窗口）
-   - 或命令行运行：
-     ```powershell
-     .\.venv\Scripts\python.exe app.py
-     ```
-   - 浏览器模式调试：
-     ```powershell
-     .\.venv\Scripts\python.exe app.py --web
-     ```
+3. 如需自行重新打包绿色便携版：
+   ```powershell
+   .\.venv\Scripts\python.exe build_portable.py
+   ```

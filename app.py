@@ -10,24 +10,36 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
 from pathlib import Path
 from typing import Any
 
+# In PyInstaller --windowed mode on Windows, sys.stdout/stderr can be None
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+# Fast-path subprocess dispatch for frozen portable .exe (no Flask/webview overhead)
+if len(sys.argv) >= 3 and sys.argv[1] == "--screen-tool":
+    from core import screen_tools
+
+    screen_tools.run_cli(sys.argv[2:])
+    sys.exit(0)
+
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from core import actions
 from core.compiler import compile_graph_to_python
 from core.exporter import EXPORTS_DIR, build_standalone_exe, export_python_script
+from core.paths import APP_DIR, FLOWS_DIR, IS_FROZEN, TEMPLATES_DIR, WEB_DIR
 from core.runtime import FlowRuntime
 from core.schema import get_schema_payload
 
-BASE_DIR = Path(__file__).resolve().parent
-WEB_DIR = BASE_DIR / "web"
-FLOWS_DIR = BASE_DIR / "flows"
-TEMPLATES_DIR = BASE_DIR / "assets" / "templates"
+BASE_DIR = APP_DIR
 
 FLOWS_DIR.mkdir(parents=True, exist_ok=True)
 TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
@@ -69,7 +81,7 @@ def api_list_flows():
     items = []
     for p in sorted(FLOWS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
             items.append({
                 "id": p.stem,
                 "name": data.get("name", p.stem),
@@ -86,7 +98,7 @@ def api_get_flow(flow_id: str):
     p = FLOWS_DIR / f"{_safe_filename(flow_id)}.json"
     if not p.exists():
         return jsonify({"ok": False, "error": "流程文件不存在"}), 404
-    data = json.loads(p.read_text(encoding="utf-8"))
+    data = json.loads(p.read_text(encoding="utf-8-sig"))
     return jsonify({"ok": True, "id": p.stem, "flow": data})
 
 
@@ -154,7 +166,6 @@ def api_events():
 def api_windows():
     try:
         wins = actions.list_open_windows()
-        # Filter out FlowScript Studio itself
         wins = [w for w in wins if "FlowScript Studio" not in w["title"]]
         return jsonify({"ok": True, "windows": wins})
     except Exception as exc:
@@ -166,7 +177,6 @@ def api_screen_tool(mode: str):
     if mode not in ("pick_point", "pick_color", "capture_region", "capture_template"):
         return jsonify({"ok": False, "error": f"不支持的拾取模式: {mode}"}), 400
 
-    # Briefly minimize main desktop window so user can pick underneath it
     minimized = False
     if _MAIN_WINDOW is not None:
         try:
@@ -176,18 +186,40 @@ def api_screen_tool(mode: str):
         except Exception:
             pass
 
-    cmd = [sys.executable, "-m", "core.screen_tools", mode]
+    tmp_fd, tmp_out_path = tempfile.mkstemp(prefix="fss_pick_", suffix=".json")
+    os.close(tmp_fd)
+    out_file = Path(tmp_out_path)
+
+    if IS_FROZEN:
+        cmd = [sys.executable, "--screen-tool", mode]
+    else:
+        cmd = [sys.executable, "-m", "core.screen_tools", mode]
     if mode == "capture_template":
         cmd.append(str(TEMPLATES_DIR))
+    cmd.extend(["--out-file", str(out_file)])
 
     try:
-        proc = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True, timeout=120)
-        raw = (proc.stdout or "").strip()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            creationflags=creationflags,
+        )
+        raw = out_file.read_text(encoding="utf-8-sig").strip() if out_file.exists() else ""
+        if not raw:
+            raw = (proc.stdout or "").strip()
         data = json.loads(raw) if raw else {"cancelled": True, "error": proc.stderr.strip()}
         return jsonify({"ok": True, **data})
     except Exception as exc:
         return jsonify({"ok": False, "cancelled": True, "error": str(exc)})
     finally:
+        try:
+            out_file.unlink(missing_ok=True)
+        except Exception:
+            pass
         if minimized and _MAIN_WINDOW is not None:
             try:
                 _MAIN_WINDOW.restore()
@@ -232,13 +264,53 @@ def _start_flask(port: int) -> None:
     app.run(host="127.0.0.1", port=port, debug=False, threaded=True, use_reloader=False)
 
 
+def _run_flow_headless(flow_path: str) -> int:
+    p = Path(flow_path)
+    if not p.is_absolute():
+        p = APP_DIR / p
+    if not p.exists():
+        print(f"[ERROR] Flow file not found: {p}", file=sys.stderr)
+        return 1
+    graph = json.loads(p.read_text(encoding="utf-8-sig"))
+    q = runtime.subscribe()
+    ok, msg = runtime.start(graph)
+    if not ok:
+        print(f"[ERROR] {msg}", file=sys.stderr)
+        return 1
+    exit_code = 0
+    try:
+        while True:
+            try:
+                ev = q.get(timeout=0.5)
+            except queue.Empty:
+                if not runtime.is_running():
+                    break
+                continue
+            etype = ev.get("type")
+            if etype == "log":
+                print(f"[{ev.get('time')}] [{ev.get('level', 'info').upper()}] {ev.get('message')}")
+            elif etype == "run_end":
+                if ev.get("status") == "error":
+                    exit_code = 1
+                break
+    except KeyboardInterrupt:
+        runtime.stop("KeyboardInterrupt")
+    finally:
+        runtime.unsubscribe(q)
+    return exit_code
+
+
 def main() -> None:
     global _MAIN_WINDOW
     parser = argparse.ArgumentParser(description="FlowScript Studio")
     parser.add_argument("--web", action="store_true", help="Run in browser mode instead of native desktop window")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser in --web mode")
     parser.add_argument("--port", type=int, default=0, help="Port to bind")
+    parser.add_argument("--run-flow", type=str, default="", help="Run a saved flow JSON file headlessly and exit")
     args = parser.parse_args()
+
+    if args.run_flow:
+        sys.exit(_run_flow_headless(args.run_flow))
 
     port = args.port if args.port > 0 else _pick_free_port()
     url = f"http://127.0.0.1:{port}"
@@ -246,7 +318,6 @@ def main() -> None:
     server_thread = threading.Thread(target=_start_flask, args=(port,), daemon=True)
     server_thread.start()
 
-    # Wait briefly until HTTP server accepts connections
     for _ in range(40):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
