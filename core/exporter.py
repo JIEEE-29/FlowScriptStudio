@@ -41,14 +41,23 @@ def export_python_script(graph: dict[str, Any]) -> dict[str, Any]:
 def _find_python_with_pyinstaller() -> str | None:
     if not IS_FROZEN:
         return sys.executable
-    py = shutil.which("python")
-    if not py:
-        return None
-    try:
-        chk = subprocess.run([py, "-c", "import PyInstaller"], capture_output=True, timeout=10)
-        return py if chk.returncode == 0 else None
-    except Exception:
-        return None
+    candidates = []
+    # Also check dev .venv if running portable build inside workspace
+    for parent in (APP_DIR, APP_DIR.parent, APP_DIR.parent.parent):
+        vpy = parent / ".venv" / "Scripts" / "python.exe"
+        if vpy.exists():
+            candidates.append(str(vpy))
+    sys_py = shutil.which("python")
+    if sys_py:
+        candidates.append(sys_py)
+    for py in candidates:
+        try:
+            chk = subprocess.run([py, "-c", "import PyInstaller"], capture_output=True, timeout=10)
+            if chk.returncode == 0:
+                return py
+        except Exception:
+            continue
+    return None
 
 
 def build_standalone_exe(graph: dict[str, Any]) -> dict[str, Any]:
@@ -78,12 +87,14 @@ def build_standalone_exe(graph: dict[str, Any]) -> dict[str, Any]:
             "note": "绿色版已生成一键双击启动脚本（本机未装 Python/PyInstaller）",
         }
 
+    code_text = py_path.read_text(encoding="utf-8")
     build_dir = BASE_DIR / "build" / stem
     cmd = [
         py_exe,
         "-m",
         "PyInstaller",
         "--noconfirm",
+        "--clean",
         "--onefile",
         "--distpath",
         str(EXPORTS_DIR),
@@ -93,10 +104,19 @@ def build_standalone_exe(graph: dict[str, Any]) -> dict[str, Any]:
         str(build_dir),
         "--name",
         stem,
-        str(py_path),
     ]
+    icon_file = BASE_DIR / "assets" / "app_icon.ico"
+    if icon_file.exists():
+        cmd.extend(["--icon", str(icon_file)])
+    if "rapidocr_onnxruntime" in code_text:
+        cmd.extend(["--collect-all", "rapidocr_onnxruntime"])
+    if "win32gui" in code_text:
+        cmd.extend(["--hidden-import", "win32gui", "--hidden-import", "win32con", "--hidden-import", "win32api"])
+    if "cv2" in code_text:
+        cmd.extend(["--hidden-import", "cv2", "--hidden-import", "numpy", "--hidden-import", "mss"])
     if TEMPLATES_DIR.exists() and any(TEMPLATES_DIR.iterdir()):
         cmd.extend(["--add-data", f"{TEMPLATES_DIR};assets/templates"])
+    cmd.append(str(py_path))
 
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_FROZEN else 0
