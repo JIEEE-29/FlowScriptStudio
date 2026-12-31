@@ -44,9 +44,10 @@
         <div class="divider-v"></div>
 
         <div class="btn-group">
-          <button id="btnExportPy" class="btn btn-secondary" title="编译并导出独立 .py 脚本">导出 .py</button>
-          <button id="btnExportExe" class="btn btn-secondary" title="使用 PyInstaller 打包为独立 .exe">打包 .exe</button>
+          <button id="btnExportBundle" class="btn btn-secondary" title="打包流程图、参数表和找图模板为单个 .flow.json 文件，可直接上传到 FlyButter 执行">导出流程包</button>
           <button id="btnPushFlyButter" class="btn btn-secondary" title="一键推送当前流程和找图模板到 FlyButter 自动脚本插件">推到 FlyButter</button>
+          <button id="btnExportPy" class="btn btn-ghost" title="编译并导出独立 .py 脚本">导出 .py</button>
+          <button id="btnExportExe" class="btn btn-ghost" title="使用 PyInstaller 打包为独立 .exe">打包 .exe</button>
         </div>
 
         <div class="divider-v"></div>
@@ -191,7 +192,7 @@
   <!-- Remote Targets & FlyButter Link Dialog -->
   <dialog id="targetDialog" class="studio-dialog studio-dialog-wide">
     <div class="dialog-header">
-      <h3>远程联动与副机执行器（FlyButter + FlyLan）</h3>
+      <h3>FlyButter / FlyLan 联动（编辑与调试）</h3>
       <button id="btnCloseTargetDialog" class="btn btn-xs btn-ghost">关闭</button>
     </div>
     <div class="dialog-tabs" id="targetDialogTabs">
@@ -204,32 +205,28 @@
       <div class="fb-runner-bar">
         <div class="fb-runner-info">
           <span class="status-dot" id="fbRunnerDot"></span>
-          <span id="fbRunnerStatusText">副机执行器未启动</span>
+          <span id="fbRunnerStatusText">尚未连接 FlyButter 中心</span>
         </div>
         <div class="fb-runner-actions">
-          <button id="btnToggleFbRunner" type="button" class="btn btn-xs btn-secondary">启动副机执行器</button>
-          <button id="btnDialogPushFlow" type="button" class="btn btn-xs btn-ghost">推送当前流程</button>
+          <button id="btnDialogExportBundle" type="button" class="btn btn-xs btn-secondary">导出单文件流程包</button>
+          <button id="btnDialogPushFlow" type="button" class="btn btn-xs btn-ghost">直推到 FlyButter</button>
         </div>
       </div>
 
       <div class="target-form" style="margin-bottom:10px;">
-        <div class="target-form-title">连接 FlyButter「自动脚本」插件（粘贴网页中提供的接口地址与令牌）</div>
-        <div class="target-form-grid fb-grid">
+        <div class="target-form-title">连接 FlyButter「自动脚本」插件（用于拉取 FlyLan 电脑抓图/调试或一键推流程）</div>
+        <div class="target-form-grid" style="grid-template-columns:1.35fr 1fr;">
           <input id="inpFbServer" type="text" class="field-input" placeholder="接口地址（如 https://你的中心/p/flow.script）" />
-          <input id="inpFbToken" type="text" class="field-input" placeholder="执行器令牌 Token" />
-          <input id="inpFbName" type="text" class="field-input" placeholder="本副机名称（如 办公室副机）" />
+          <input id="inpFbToken" type="text" class="field-input" placeholder="访问令牌 Token" />
         </div>
         <div class="target-form-actions">
-          <label class="fb-auto-chk">
-            <input id="chkFbAutoRunner" type="checkbox" />
-            打开本软件时自动启动后台副机执行器
-          </label>
+          <span class="target-hint">本软件专注编辑与调试；后台执行请使用独立打包的 FlowRunner_Win10.zip 在 FlyButter 网页端一键指定 FlyLan 电脑部署。</span>
           <button id="btnSaveFbConfig" type="button" class="btn btn-run" style="height:29px;padding:0 12px;">保存并连接</button>
         </div>
       </div>
 
       <div class="fb-agents-head">
-        <span>FlyLan 在线电脑（无需填局域网 IP，直接选用或由网页批量下发）</span>
+        <span>FlyLan 在线电脑（选用后可直接远程截模板图、单步调试）</span>
         <button id="btnRefreshFbAgents" type="button" class="btn btn-xs btn-ghost">刷新</button>
       </div>
       <div id="fbAgentList" class="dialog-list" style="max-height:200px;padding:0;"></div>

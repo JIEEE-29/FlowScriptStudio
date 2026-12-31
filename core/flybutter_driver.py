@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import secrets
 import socket
@@ -23,6 +24,7 @@ from typing import Any
 
 from core import actions
 from core.paths import APP_DIR, TEMPLATES_DIR
+from core.version import RUNNER_VERSION
 
 FLYBUTTER_CONFIG_FILE = APP_DIR / "flybutter.json"
 
@@ -149,6 +151,73 @@ def collect_flow_templates(graph: dict[str, Any]) -> dict[str, str]:
     return templates
 
 
+def build_flow_package(
+    graph: dict[str, Any],
+    name: str = "",
+    description: str = "",
+    params: list[dict[str, str]] | None = None,
+    templates: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a self-contained single-file JSON flow bundle for FlyButter upload."""
+    flow_name = (name or graph.get("name") or "未命名流程").strip()
+    clean_graph = dict(graph)
+    clean_graph["name"] = flow_name
+    return {
+        "format": "flowscript-bundle",
+        "schemaVersion": 1,
+        "name": flow_name,
+        "description": (description or "").strip(),
+        "params": params if params is not None else extract_flow_params(clean_graph),
+        "templates": templates if templates is not None else collect_flow_templates(clean_graph),
+        "graph": clean_graph,
+    }
+
+
+def load_runner_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Load headless FlowRunner configuration from file and environment overrides."""
+    default_cfg: dict[str, Any] = {
+        "server": "",
+        "token": "",
+        "runner_id": "",
+        "runner_name": socket.gethostname() or "LAN副机",
+    }
+    candidates: list[Path] = []
+    if config_path:
+        candidates.append(Path(config_path))
+    else:
+        candidates.extend([
+            APP_DIR / "runner_config.json",
+            APP_DIR.parent / "runner_config.json",
+            FLYBUTTER_CONFIG_FILE,
+        ])
+    loaded: dict[str, Any] = {}
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    loaded = raw
+                    break
+            except Exception:
+                continue
+
+    cfg = {**default_cfg, **loaded}
+    if os.environ.get("FLOWRUNNER_SERVER"):
+        cfg["server"] = os.environ["FLOWRUNNER_SERVER"]
+    if os.environ.get("FLOWRUNNER_TOKEN"):
+        cfg["token"] = os.environ["FLOWRUNNER_TOKEN"]
+    if os.environ.get("FLOWRUNNER_ID"):
+        cfg["runner_id"] = os.environ["FLOWRUNNER_ID"]
+    if os.environ.get("FLOWRUNNER_NAME"):
+        cfg["runner_name"] = os.environ["FLOWRUNNER_NAME"]
+
+    cfg["server"] = normalize_flybutter_server(str(cfg.get("server") or ""))
+    cfg["token"] = str(cfg.get("token") or "").strip()
+    cfg["runner_id"] = str(cfg.get("runner_id") or "").strip() or f"runner_{secrets.token_hex(4)}"
+    cfg["runner_name"] = str(cfg.get("runner_name") or "").strip() or socket.gethostname() or "LAN副机"
+    return cfg
+
+
 class FlyButterClient:
     def __init__(
         self,
@@ -157,12 +226,14 @@ class FlyButterClient:
         runner_id: str = "",
         runner_name: str = "",
         timeout: float = 20.0,
+        runner_version: str = RUNNER_VERSION,
     ) -> None:
         self.server = normalize_flybutter_server(server)
         self.token = (token or "").strip()
         self.runner_id = (runner_id or "").strip() or f"runner_{secrets.token_hex(4)}"
         self.runner_name = (runner_name or "").strip() or socket.gethostname() or "LAN副机"
         self.hostname = socket.gethostname() or ""
+        self.runner_version = (runner_version or RUNNER_VERSION).strip()
         self.timeout = timeout
 
     def _headers(self) -> dict[str, str]:
@@ -210,6 +281,7 @@ class FlyButterClient:
             "runnerId": self.runner_id,
             "name": self.runner_name,
             "hostname": self.hostname,
+            "version": self.runner_version,
         })
 
     def ping(self) -> dict[str, Any]:

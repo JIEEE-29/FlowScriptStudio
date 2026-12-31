@@ -37,6 +37,7 @@ from core.compiler import compile_graph_to_python
 from core.exporter import EXPORTS_DIR, build_standalone_exe, export_python_script
 from core.flybutter_driver import (
     FlyLanAgentDriver,
+    build_flow_package,
     build_flybutter_client,
     load_flybutter_config,
     save_flybutter_config,
@@ -559,6 +560,29 @@ def api_screen_tool(mode: str):
                 pass
 
 
+@app.route("/api/export/bundle", methods=["POST"])
+def api_export_bundle():
+    payload = request.get_json(force=True) or {}
+    graph = payload.get("graph") if isinstance(payload.get("graph"), dict) else payload
+    if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
+        return jsonify({"ok": False, "error": "流程数据无效（缺少 nodes）"}), 400
+    name = str(payload.get("name") or graph.get("name") or "未命名流程").strip() or "未命名流程"
+    desc = str(payload.get("description") or "").strip()
+    bundle = build_flow_package(graph=graph, name=name, description=desc)
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    fname = f"{_safe_filename(name)}.flow.json"
+    out_path = EXPORTS_DIR / fname
+    out_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+    return jsonify({
+        "ok": True,
+        "filename": fname,
+        "path": str(out_path),
+        "paramCount": len(bundle.get("params") or []),
+        "templateCount": len(bundle.get("templates") or {}),
+        "bundle": bundle,
+    })
+
+
 @app.route("/api/export/py", methods=["POST"])
 def api_export_py():
     graph = request.get_json(force=True) or {}
@@ -654,10 +678,6 @@ def main() -> None:
 
     if args.run_flow:
         sys.exit(_run_flow_headless(args.run_flow, args.target, args.token))
-
-    fb_cfg = load_flybutter_config()
-    if fb_cfg.get("auto_runner") and fb_cfg.get("server") and fb_cfg.get("token"):
-        fb_runner.start()
 
     port = args.port if args.port > 0 else _pick_free_port()
     url = f"http://127.0.0.1:{port}"

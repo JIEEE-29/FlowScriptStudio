@@ -55,10 +55,11 @@ def _materialize_templates(graph: dict[str, Any], templates: dict[str, str] | No
 
 
 class FlyButterRunner:
-    def __init__(self) -> None:
+    def __init__(self, on_log: Any = None) -> None:
         self._lock = threading.Lock()
         self._running = False
         self._connected = False
+        self._disabled = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._client: FlyButterClient | None = None
@@ -66,12 +67,21 @@ class FlyButterRunner:
         self._last_error = ""
         self._last_poll_at = 0.0
         self._completed_count = 0
+        self._on_log = on_log
+
+    def _emit_log(self, msg: str) -> None:
+        if callable(self._on_log):
+            try:
+                self._on_log(msg)
+            except Exception:
+                pass
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "running": self._running,
                 "connected": self._connected,
+                "disabled": self._disabled,
                 "last_error": self._last_error,
                 "last_poll_at": int(self._last_poll_at * 1000) if self._last_poll_at else 0,
                 "active_count": len(self._active_runtimes),
@@ -119,8 +129,10 @@ class FlyButterRunner:
                 break
             try:
                 res = client.poll(timeout=18.0)
+                disabled = bool(res.get("disabled"))
                 with self._lock:
                     self._connected = True
+                    self._disabled = disabled
                     self._last_error = ""
                     self._last_poll_at = time.time()
 
@@ -128,7 +140,17 @@ class FlyButterRunner:
                     with self._lock:
                         rt = self._active_runtimes.get(stop_id)
                     if rt:
+                        self._emit_log(f"Stopping job {stop_id} on FlyButter request")
                         rt.stop("FlyButter 控制台请求停止")
+
+                if res.get("selfStop"):
+                    self._emit_log("Received selfStop from FlyButter; shutting down runner")
+                    self.stop()
+                    break
+
+                if disabled:
+                    self._stop_event.wait(12.0)
+                    continue
 
                 for claimed in res.get("jobs") or []:
                     self._spawn_job(client, claimed)
@@ -136,6 +158,7 @@ class FlyButterRunner:
                 with self._lock:
                     self._connected = False
                     self._last_error = str(exc)
+                self._emit_log(f"Poll error: {exc}")
                 # Backoff cleanly on network error while staying interruptible
                 self._stop_event.wait(3.0)
 
@@ -158,6 +181,7 @@ class FlyButterRunner:
             daemon=True,
             name=f"FBJob-{job_id}",
         )
+        self._emit_log(f"Starting job {job_id} ({job.get('flowName') or ''}) on {job.get('agentName') or job.get('agentId') or ''}")
         t.start()
 
     def _run_job(self, client: FlyButterClient, claimed: dict[str, Any]) -> None:

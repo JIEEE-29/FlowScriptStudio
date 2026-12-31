@@ -263,36 +263,28 @@
 
   function renderFlyButterUI() {
     const cfg = state.fb.config || {};
-    const runner = state.fb.runner || {};
+    const onlineCnt = (state.flylanAgents || []).filter((a) => a.online).length;
+    const connected = Boolean(state.fb.configured && !state.fb.error);
     const mgrBtn = $("btnManageTargets");
-    if (mgrBtn) mgrBtn.classList.toggle("fb-online", Boolean(runner.running && runner.connected));
+    if (mgrBtn) mgrBtn.classList.toggle("fb-online", connected);
 
     const inpSrv = $("inpFbServer");
     if (inpSrv && document.activeElement !== inpSrv) inpSrv.value = cfg.server || "";
     const inpTok = $("inpFbToken");
     if (inpTok && document.activeElement !== inpTok) inpTok.value = cfg.token || "";
-    const inpName = $("inpFbName");
-    if (inpName && document.activeElement !== inpName) inpName.value = cfg.runner_name || "";
-    const chkAuto = $("chkFbAutoRunner");
-    if (chkAuto) chkAuto.checked = Boolean(cfg.auto_runner);
 
     const dot = $("fbRunnerDot");
     const stText = $("fbRunnerStatusText");
-    const togBtn = $("btnToggleFbRunner");
-    if (dot && stText && togBtn) {
-      if (runner.running && runner.connected) {
+    if (dot && stText) {
+      if (connected) {
         dot.className = "status-dot running";
-        const busy = runner.active_count ? ` · 正在执行 ${runner.active_count} 个任务` : " · 在线候命";
-        stText.textContent = `副机执行器运行中${busy}（已完成 ${runner.completed_count || 0}）`;
-        togBtn.textContent = "停止副机执行器";
-      } else if (runner.running) {
+        stText.textContent = `已连接 FlyButter 中心 · ${onlineCnt} 台 FlyLan 在线电脑可用于抓图与调试`;
+      } else if (state.fb.configured && state.fb.error) {
         dot.className = "status-dot error";
-        stText.textContent = `副机执行器重连中：${runner.last_error || "等待中心响应"}`;
-        togBtn.textContent = "停止副机执行器";
+        stText.textContent = `连接异常：${state.fb.error}`;
       } else {
         dot.className = "status-dot";
-        stText.textContent = state.fb.configured ? "已配置 FlyButter（副机执行器未启动）" : "尚未连接 FlyButter 中心";
-        togBtn.textContent = "启动副机执行器";
+        stText.textContent = "尚未连接 FlyButter（可不连接，直接点顶部「导出流程包」上传到网页）";
       }
     }
 
@@ -357,6 +349,35 @@
         toast(`已切换执行目标：${getSelectedTargetLabel()}`, "ok");
       });
     });
+  }
+
+  async function exportCurrentFlowBundle() {
+    state.graph.name = elFlowName.value.trim() || "未命名流程";
+    const res = await api("/api/export/bundle", {
+      method: "POST",
+      body: JSON.stringify({
+        name: state.graph.name,
+        graph: state.graph,
+      }),
+    });
+    if (!res.ok) {
+      toast(res.error || "导出流程包失败", "err");
+      return;
+    }
+    try {
+      const blob = new Blob([JSON.stringify(res.bundle, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename || `${state.graph.name}.flow.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (_) {
+      // File is also saved in exports/ on disk
+    }
+    toast(`已导出流程包 exports/${res.filename}（${res.paramCount || 0} 个参数，${res.templateCount || 0} 张模板图），可直接上传 FlyButter`, "ok");
   }
 
   async function pushCurrentFlowToFlyButter() {
@@ -1784,6 +1805,10 @@
     });
     $("btnCloseTargetDialog").addEventListener("click", () => elTargetDialog.close());
 
+    $("btnExportBundle").addEventListener("click", exportCurrentFlowBundle);
+    if ($("btnDialogExportBundle")) {
+      $("btnDialogExportBundle").addEventListener("click", exportCurrentFlowBundle);
+    }
     $("btnPushFlyButter").addEventListener("click", pushCurrentFlowToFlyButter);
     $("btnDialogPushFlow").addEventListener("click", pushCurrentFlowToFlyButter);
 
@@ -1806,8 +1831,7 @@
           body: JSON.stringify({
             server: $("inpFbServer").value.trim(),
             token: $("inpFbToken").value.trim(),
-            runner_name: $("inpFbName").value.trim(),
-            auto_runner: $("chkFbAutoRunner").checked,
+            auto_runner: false,
           }),
         });
         if (res.ok) {
@@ -1824,16 +1848,6 @@
         btn.disabled = false;
         btn.textContent = "保存并连接";
       }
-    });
-
-    $("btnToggleFbRunner").addEventListener("click", async () => {
-      const res = await api("/api/flybutter/runner/toggle", { method: "POST", body: JSON.stringify({}) });
-      if (res.ok) {
-        toast(res.message || "状态已更新", "ok");
-      } else {
-        toast(res.message || "操作失败", "err");
-      }
-      await refreshFlyButter(false);
     });
 
     $("btnRefreshFbAgents").addEventListener("click", async () => {
