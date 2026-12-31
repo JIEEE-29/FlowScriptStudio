@@ -35,6 +35,13 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from core import actions
 from core.compiler import compile_graph_to_python
 from core.exporter import EXPORTS_DIR, build_standalone_exe, export_python_script
+from core.flybutter_driver import (
+    FlyLanAgentDriver,
+    build_flybutter_client,
+    load_flybutter_config,
+    save_flybutter_config,
+)
+from core.flybutter_runner import FlyButterRunner, run_forever_cli
 from core.paths import APP_DIR, FLOWS_DIR, IS_FROZEN, TEMPLATES_DIR, WEB_DIR
 from core.remote_driver import (
     RemoteDriver,
@@ -56,14 +63,18 @@ app = Flask(__name__, static_folder=str(WEB_DIR), static_url_path="")
 app.json.sort_keys = False
 runtime = FlowRuntime()
 job_manager = MultiJobManager()
+fb_runner = FlyButterRunner()
 _MAIN_WINDOW: Any = None
 
 
 def _resolve_target_dict(target_spec: Any = None) -> dict[str, Any] | None:
-    if isinstance(target_spec, dict) and target_spec.get("url"):
+    if isinstance(target_spec, dict) and (target_spec.get("url") or target_spec.get("type") == "flylan"):
         return target_spec
     if isinstance(target_spec, str) and target_spec.strip():
         tid = target_spec.strip()
+        if tid.startswith("flylan:"):
+            aid = tid[7:].strip()
+            return {"type": "flylan", "agentId": aid, "name": aid} if aid else None
         for t in load_saved_targets():
             if t.get("id") == tid:
                 return t
@@ -72,14 +83,29 @@ def _resolve_target_dict(target_spec: Any = None) -> dict[str, Any] | None:
     return None
 
 
-def _driver_from_query() -> RemoteDriver | None:
+def _build_driver_for_target(target_spec: Any = None) -> Any:
+    spec = _resolve_target_dict(target_spec)
+    if not spec:
+        return None
+    if spec.get("type") == "flylan":
+        client = build_flybutter_client()
+        if not client:
+            raise RuntimeError("尚未配置 FlyButter 联动地址与令牌")
+        aid = str(spec.get("agentId") or "").strip()
+        if not aid:
+            return None
+        return FlyLanAgentDriver(client, agent_id=aid, agent_name=str(spec.get("name") or aid))
+    return build_driver_from_spec(spec)
+
+
+def _driver_from_query() -> Any:
     tid = request.args.get("targetId", "").strip()
     turl = request.args.get("targetUrl", "").strip()
     ttok = request.args.get("targetToken", "").strip()
     if turl:
         return build_driver_from_spec({"url": turl, "token": ttok})
     if tid:
-        return build_driver_from_spec(_resolve_target_dict(tid))
+        return _build_driver_for_target(tid)
     return None
 
 
@@ -171,7 +197,10 @@ def api_run():
         graph = payload
         target = None
         initial_vars = None
-    driver = build_driver_from_spec(target)
+    try:
+        driver = _build_driver_for_target(target)
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 400
     ok, msg = runtime.start(graph, driver=driver, initial_vars=initial_vars)
     return jsonify({"ok": ok, "message": msg}), (200 if ok else 409)
 
@@ -214,13 +243,104 @@ def api_delete_target(tid: str):
 @app.route("/api/targets/ping", methods=["POST"])
 def api_ping_target():
     payload = request.get_json(force=True) or {}
-    target = _resolve_target_dict(payload.get("target") or payload.get("id") or payload)
-    drv = build_driver_from_spec(target)
+    try:
+        drv = _build_driver_for_target(payload.get("target") or payload.get("id") or payload)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
     if not drv:
         return jsonify({"ok": False, "error": "缺少远程主机地址"}), 400
     try:
         info = drv.ping()
         return jsonify({"ok": True, **info})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+
+
+@app.route("/api/flybutter/status", methods=["GET"])
+def api_flybutter_status():
+    cfg = load_flybutter_config()
+    st = fb_runner.status()
+    agents: list[dict[str, Any]] = []
+    fb_error = ""
+    client = build_flybutter_client(cfg)
+    if client is not None and request.args.get("fetch", "1") != "0":
+        try:
+            ping_res = client.ping()
+            agents = ping_res.get("agents") or []
+            fb_error = str(ping_res.get("flylanError") or "")
+        except Exception as exc:
+            fb_error = str(exc)
+    return jsonify({
+        "ok": True,
+        "configured": bool(cfg.get("server") and cfg.get("token")),
+        "config": cfg,
+        "runner": st,
+        "agents": agents,
+        "error": fb_error,
+    })
+
+
+@app.route("/api/flybutter/config", methods=["POST"])
+def api_flybutter_config():
+    payload = request.get_json(force=True) or {}
+    cfg = save_flybutter_config(payload)
+    client = build_flybutter_client(cfg)
+    if not client:
+        fb_runner.stop()
+        return jsonify({"ok": True, "configured": False, "config": cfg, "runner": fb_runner.status(), "agents": []})
+    try:
+        ping_res = client.ping()
+        if cfg.get("auto_runner") or fb_runner.status()["running"]:
+            fb_runner.start(client)
+        return jsonify({
+            "ok": True,
+            "configured": True,
+            "config": cfg,
+            "runner": fb_runner.status(),
+            "agents": ping_res.get("agents") or [],
+            "latency_ms": ping_res.get("latency_ms", 0),
+            "flylanError": ping_res.get("flylanError", ""),
+        })
+    except Exception as exc:
+        return jsonify({
+            "ok": False,
+            "configured": True,
+            "config": cfg,
+            "runner": fb_runner.status(),
+            "error": str(exc),
+        }), 502
+
+
+@app.route("/api/flybutter/runner/toggle", methods=["POST"])
+def api_flybutter_runner_toggle():
+    payload = request.get_json(silent=True) or {}
+    enable = payload.get("enable")
+    cur_running = fb_runner.status()["running"]
+    want = (not cur_running) if enable is None else bool(enable)
+    if want:
+        ok, msg = fb_runner.start()
+        return jsonify({"ok": ok, "message": msg, "runner": fb_runner.status()}), (200 if ok else 400)
+    fb_runner.stop()
+    return jsonify({"ok": True, "message": "副机执行器已停止", "runner": fb_runner.status()})
+
+
+@app.route("/api/flybutter/upload_flow", methods=["POST"])
+def api_flybutter_upload_flow():
+    payload = request.get_json(force=True) or {}
+    graph = payload.get("graph")
+    if not isinstance(graph, dict):
+        return jsonify({"ok": False, "error": "缺少流程内容"}), 400
+    client = build_flybutter_client()
+    if not client:
+        return jsonify({"ok": False, "error": "请先在「主机管理 → FlyButter 联动」填写接口地址与令牌"}), 400
+    try:
+        res = client.upload_flow(
+            graph=graph,
+            name=str(payload.get("name") or graph.get("name") or "未命名流程"),
+            description=str(payload.get("description") or ""),
+            flow_id=str(payload.get("id") or ""),
+        )
+        return jsonify({"ok": True, "flow": res.get("flow")})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 502
 
@@ -238,8 +358,10 @@ def api_runner_start():
         if not p.exists():
             return jsonify({"ok": False, "error": f"流程不存在: {fid}"}), 404
         graph = json.loads(p.read_text(encoding="utf-8-sig"))
-    target = _resolve_target_dict(payload.get("target") or payload.get("targetId"))
-    drv = build_driver_from_spec(target)
+    try:
+        drv = _build_driver_for_target(payload.get("target") or payload.get("targetId"))
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
     initial_vars = payload.get("vars") if isinstance(payload.get("vars"), dict) else None
     job_id = job_manager.start_job(graph, driver=drv, initial_vars=initial_vars)
     return jsonify({"ok": True, "jobId": job_id})
@@ -365,8 +487,10 @@ def api_screen_tool(mode: str):
         return jsonify({"ok": False, "error": f"不支持的拾取模式: {mode}"}), 400
 
     payload = request.get_json(silent=True) or {}
-    target = _resolve_target_dict(payload.get("target") or payload.get("targetId"))
-    drv = build_driver_from_spec(target)
+    try:
+        drv = _build_driver_for_target(payload.get("target") or payload.get("targetId"))
+    except Exception as exc:
+        return jsonify({"ok": False, "cancelled": True, "error": str(exc)})
 
     remote_img_file: Path | None = None
     minimized = False
@@ -519,10 +643,21 @@ def main() -> None:
     parser.add_argument("--run-flow", type=str, default="", help="Run a saved flow JSON file headlessly and exit")
     parser.add_argument("--target", type=str, default="", help="Remote FlowAgent URL when using --run-flow")
     parser.add_argument("--token", type=str, default="", help="Remote FlowAgent token when using --run-flow")
+    parser.add_argument("--flybutter-runner", action="store_true", help="Run headless FlyButter LAN runner daemon")
+    parser.add_argument("--fb-server", type=str, default="", help="FlyButter flow.script plugin URL")
+    parser.add_argument("--fb-token", type=str, default="", help="FlyButter runner token")
+    parser.add_argument("--fb-name", type=str, default="", help="Display name for this LAN runner")
     args = parser.parse_args()
+
+    if args.flybutter_runner:
+        sys.exit(run_forever_cli(args.fb_server, args.fb_token, args.fb_name))
 
     if args.run_flow:
         sys.exit(_run_flow_headless(args.run_flow, args.target, args.token))
+
+    fb_cfg = load_flybutter_config()
+    if fb_cfg.get("auto_runner") and fb_cfg.get("server") and fb_cfg.get("token"):
+        fb_runner.start()
 
     port = args.port if args.port > 0 else _pick_free_port()
     url = f"http://127.0.0.1:{port}"

@@ -26,6 +26,8 @@
     activeTab: "inspector",
     ctxWorldPos: { x: 200, y: 200 },
     targets: [],
+    flylanAgents: [],
+    fb: { configured: false, config: {}, runner: {}, error: "" },
     selectedTargetId: "",
   };
 
@@ -171,6 +173,7 @@
 
     renderPalette();
     await refreshTargets();
+    await refreshFlyButter(true);
     await refreshFlowList();
 
     if (state.flows.length > 0) {
@@ -183,6 +186,50 @@
     bindEvents();
   }
 
+  function renderTargetSelect() {
+    const prev = state.selectedTargetId;
+    let html = '<option value="">本机执行</option>';
+    const onlineFly = (state.flylanAgents || []).filter((a) => a.online);
+    if (onlineFly.length) {
+      html += '<optgroup label="FlyLan 在线电脑">';
+      html += onlineFly
+        .map((a) => {
+          const disp = a.alias || a.name || a.id;
+          return `<option value="flylan:${escHtml(a.id)}">FlyLan: ${escHtml(disp)}</option>`;
+        })
+        .join("");
+      html += "</optgroup>";
+    }
+    if (state.targets.length) {
+      html += '<optgroup label="手动 FlowAgent 主机">';
+      html += state.targets.map((t) => `<option value="${escHtml(t.id)}">远程: ${escHtml(t.name)}</option>`).join("");
+      html += "</optgroup>";
+    }
+    elTargetSelect.innerHTML = html;
+    const validIds = new Set([
+      ...onlineFly.map((a) => `flylan:${a.id}`),
+      ...state.targets.map((t) => t.id),
+    ]);
+    if (prev && validIds.has(prev)) {
+      elTargetSelect.value = prev;
+    } else {
+      state.selectedTargetId = "";
+      elTargetSelect.value = "";
+    }
+    elTargetSelect.classList.toggle("is-remote", Boolean(state.selectedTargetId));
+  }
+
+  function getSelectedTargetLabel() {
+    if (!state.selectedTargetId) return "";
+    if (state.selectedTargetId.startsWith("flylan:")) {
+      const aid = state.selectedTargetId.slice(7);
+      const a = (state.flylanAgents || []).find((x) => x.id === aid);
+      return `FlyLan: ${(a && (a.alias || a.name)) || aid}`;
+    }
+    const t = state.targets.find((x) => x.id === state.selectedTargetId);
+    return t ? `远程: ${t.name}` : "";
+  }
+
   async function refreshTargets() {
     try {
       const res = await api("/api/targets");
@@ -190,18 +237,149 @@
     } catch (_) {
       state.targets = [];
     }
-    const prev = state.selectedTargetId;
-    elTargetSelect.innerHTML =
-      '<option value="">本机执行</option>' +
-      state.targets.map((t) => `<option value="${escHtml(t.id)}">远程: ${escHtml(t.name)}</option>`).join("");
-    if (prev && state.targets.some((t) => t.id === prev)) {
-      elTargetSelect.value = prev;
-    } else {
-      state.selectedTargetId = "";
-      elTargetSelect.value = "";
-    }
-    elTargetSelect.classList.toggle("is-remote", Boolean(state.selectedTargetId));
+    renderTargetSelect();
     renderTargetManagerList();
+  }
+
+  async function refreshFlyButter(fetchAgents = true) {
+    try {
+      const res = await api(`/api/flybutter/status?fetch=${fetchAgents ? "1" : "0"}`);
+      state.fb = {
+        configured: Boolean(res.configured),
+        config: res.config || {},
+        runner: res.runner || {},
+        error: res.error || "",
+      };
+      if (fetchAgents && Array.isArray(res.agents)) {
+        state.flylanAgents = res.agents;
+      }
+    } catch (_) {
+      state.fb = { configured: false, config: {}, runner: {}, error: "" };
+    }
+    renderTargetSelect();
+    renderFlyButterUI();
+    updateRunButtonUI();
+  }
+
+  function renderFlyButterUI() {
+    const cfg = state.fb.config || {};
+    const runner = state.fb.runner || {};
+    const mgrBtn = $("btnManageTargets");
+    if (mgrBtn) mgrBtn.classList.toggle("fb-online", Boolean(runner.running && runner.connected));
+
+    const inpSrv = $("inpFbServer");
+    if (inpSrv && document.activeElement !== inpSrv) inpSrv.value = cfg.server || "";
+    const inpTok = $("inpFbToken");
+    if (inpTok && document.activeElement !== inpTok) inpTok.value = cfg.token || "";
+    const inpName = $("inpFbName");
+    if (inpName && document.activeElement !== inpName) inpName.value = cfg.runner_name || "";
+    const chkAuto = $("chkFbAutoRunner");
+    if (chkAuto) chkAuto.checked = Boolean(cfg.auto_runner);
+
+    const dot = $("fbRunnerDot");
+    const stText = $("fbRunnerStatusText");
+    const togBtn = $("btnToggleFbRunner");
+    if (dot && stText && togBtn) {
+      if (runner.running && runner.connected) {
+        dot.className = "status-dot running";
+        const busy = runner.active_count ? ` · 正在执行 ${runner.active_count} 个任务` : " · 在线候命";
+        stText.textContent = `副机执行器运行中${busy}（已完成 ${runner.completed_count || 0}）`;
+        togBtn.textContent = "停止副机执行器";
+      } else if (runner.running) {
+        dot.className = "status-dot error";
+        stText.textContent = `副机执行器重连中：${runner.last_error || "等待中心响应"}`;
+        togBtn.textContent = "停止副机执行器";
+      } else {
+        dot.className = "status-dot";
+        stText.textContent = state.fb.configured ? "已配置 FlyButter（副机执行器未启动）" : "尚未连接 FlyButter 中心";
+        togBtn.textContent = "启动副机执行器";
+      }
+    }
+
+    const listEl = $("fbAgentList");
+    if (!listEl) return;
+    if (!state.fb.configured) {
+      listEl.innerHTML = '<div style="padding:12px;color:var(--text-muted);font-size:12px;">填写上方 FlyButter「自动脚本」插件的接口地址与令牌后，将自动列出所有 FlyLan 在线电脑。</div>';
+      return;
+    }
+    if (state.fb.error && !(state.flylanAgents || []).length) {
+      listEl.innerHTML = `<div style="padding:12px;color:#fca5a5;font-size:12px;">连接提示：${escHtml(state.fb.error)}</div>`;
+      return;
+    }
+    const sorted = (state.flylanAgents || []).slice().sort((a, b) => Number(b.online) - Number(a.online));
+    if (!sorted.length) {
+      listEl.innerHTML = '<div style="padding:12px;color:var(--text-muted);font-size:12px;">FlyLan 中暂无电脑，请先在 FlyLan 插件中安装被控端。</div>';
+      return;
+    }
+    listEl.innerHTML = sorted
+      .map((a) => {
+        const disp = a.alias || a.name || a.id;
+        const sub = [a.alias && a.name ? a.name : "", a.version ? `v${a.version}` : ""].filter(Boolean).join(" · ");
+        return `
+        <div class="target-row">
+          <div class="target-row-info">
+            <div class="target-row-name">${escHtml(disp)} <span class="${a.online ? "fb-pill-online" : "fb-pill-offline"}">${a.online ? "在线" : "离线"}</span></div>
+            <div class="target-row-url">${escHtml(sub || a.id)}</div>
+          </div>
+          <div class="target-row-actions">
+            ${a.online ? `<button type="button" class="btn btn-xs btn-secondary" data-fb-ping="${escHtml(a.id)}">测速</button>` : ""}
+            ${a.online ? `<button type="button" class="btn btn-xs btn-ghost" data-fb-use="${escHtml(a.id)}">选用</button>` : ""}
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    listEl.querySelectorAll("[data-fb-ping]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "...";
+        const res = await api("/api/targets/ping", {
+          method: "POST",
+          body: JSON.stringify({ id: `flylan:${btn.dataset.fbPing}` }),
+        });
+        btn.disabled = false;
+        btn.textContent = "测速";
+        if (res.ok) {
+          toast(`FlyLan 通道正常 · ${res.hostname || ""} (${res.screen_width}×${res.screen_height}) · ${res.latency_ms}ms`, "ok");
+        } else {
+          toast(res.error || "通道测试失败（请确认 FlyLan 已升级到 v1.2.2-pre.1+）", "err");
+        }
+      });
+    });
+
+    listEl.querySelectorAll("[data-fb-use]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedTargetId = `flylan:${btn.dataset.fbUse}`;
+        elTargetSelect.value = state.selectedTargetId;
+        elTargetSelect.classList.add("is-remote");
+        elTargetDialog.close();
+        updateRunButtonUI();
+        toast(`已切换执行目标：${getSelectedTargetLabel()}`, "ok");
+      });
+    });
+  }
+
+  async function pushCurrentFlowToFlyButter() {
+    if (!state.fb.configured) {
+      toast("请先配置 FlyButter 接口地址与执行器令牌", "err");
+      await refreshFlyButter(false);
+      elTargetDialog.showModal();
+      return;
+    }
+    state.graph.name = elFlowName.value.trim() || "未命名流程";
+    const res = await api("/api/flybutter/upload_flow", {
+      method: "POST",
+      body: JSON.stringify({
+        name: state.graph.name,
+        graph: state.graph,
+      }),
+    });
+    if (res.ok) {
+      const f = res.flow || {};
+      toast(`已推送「${f.name || state.graph.name}」到 FlyButter 流程库（${(f.params || []).length} 个参数）`, "ok");
+    } else {
+      toast(res.error || "推送失败", "err");
+    }
   }
 
   function renderTargetManagerList() {
@@ -1358,8 +1536,8 @@
 
   // ---------- Runtime & SSE ----------
   function updateRunButtonUI() {
-    const remoteTarget = state.targets.find((t) => t.id === state.selectedTargetId);
-    const targetTag = remoteTarget ? `远程: ${remoteTarget.name}` : "本机";
+    const remoteLabel = getSelectedTargetLabel();
+    const targetTag = remoteLabel || "本机";
     if (state.running) {
       elRunBtn.classList.add("is-running");
       elRunIcon.innerHTML = FlowIcons.get("square", 13);
@@ -1371,8 +1549,8 @@
       elRunIcon.innerHTML = FlowIcons.get("play", 13);
       elRunText.textContent = "运行 (F5)";
       elStatusDot.className = "status-dot";
-      elStatusText.textContent = remoteTarget
-        ? `远程目标: ${remoteTarget.name} · 视觉计算在本机`
+      elStatusText.textContent = remoteLabel
+        ? `远程目标: ${remoteLabel} · 视觉计算在本机`
         : "就绪 · 右键画布快速添加节点";
     }
   }
@@ -1599,11 +1777,69 @@
       elTargetSelect.classList.toggle("is-remote", Boolean(state.selectedTargetId));
       updateRunButtonUI();
     });
-    $("btnManageTargets").addEventListener("click", () => {
+    $("btnManageTargets").addEventListener("click", async () => {
       renderTargetManagerList();
       elTargetDialog.showModal();
+      await refreshFlyButter(true);
     });
     $("btnCloseTargetDialog").addEventListener("click", () => elTargetDialog.close());
+
+    $("btnPushFlyButter").addEventListener("click", pushCurrentFlowToFlyButter);
+    $("btnDialogPushFlow").addEventListener("click", pushCurrentFlowToFlyButter);
+
+    $("targetDialogTabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-dtab]");
+      if (!btn) return;
+      const tab = btn.dataset.dtab;
+      $("targetDialogTabs").querySelectorAll(".dialog-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      $("dtab-flybutter").classList.toggle("hidden", tab !== "flybutter");
+      $("dtab-manual").classList.toggle("hidden", tab !== "manual");
+    });
+
+    $("btnSaveFbConfig").addEventListener("click", async () => {
+      const btn = $("btnSaveFbConfig");
+      btn.disabled = true;
+      btn.textContent = "连接中...";
+      try {
+        const res = await api("/api/flybutter/config", {
+          method: "POST",
+          body: JSON.stringify({
+            server: $("inpFbServer").value.trim(),
+            token: $("inpFbToken").value.trim(),
+            runner_name: $("inpFbName").value.trim(),
+            auto_runner: $("chkFbAutoRunner").checked,
+          }),
+        });
+        if (res.ok) {
+          state.fb = { configured: Boolean(res.configured), config: res.config || {}, runner: res.runner || {}, error: res.flylanError || "" };
+          state.flylanAgents = res.agents || [];
+          renderTargetSelect();
+          renderFlyButterUI();
+          toast(res.configured ? `FlyButter 连接成功（${(res.agents || []).filter((a) => a.online).length} 台在线 · ${res.latency_ms || 0}ms）` : "已清空 FlyButter 配置", "ok");
+        } else {
+          await refreshFlyButter(false);
+          toast(res.error || "连接 FlyButter 失败，请检查地址与令牌", "err");
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "保存并连接";
+      }
+    });
+
+    $("btnToggleFbRunner").addEventListener("click", async () => {
+      const res = await api("/api/flybutter/runner/toggle", { method: "POST", body: JSON.stringify({}) });
+      if (res.ok) {
+        toast(res.message || "状态已更新", "ok");
+      } else {
+        toast(res.message || "操作失败", "err");
+      }
+      await refreshFlyButter(false);
+    });
+
+    $("btnRefreshFbAgents").addEventListener("click", async () => {
+      await refreshFlyButter(true);
+      toast(`已刷新 FlyLan 电脑列表（${(state.flylanAgents || []).filter((a) => a.online).length} 台在线）`, "ok");
+    });
     $("btnAddTarget").addEventListener("click", async () => {
       const name = $("inpTargetName").value.trim();
       const url = $("inpTargetUrl").value.trim();

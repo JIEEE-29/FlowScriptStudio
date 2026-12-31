@@ -10,6 +10,7 @@ exports/*.exe
 exports/*.py
 exports/*.png
 targets.json
+flybutter.json
 .DS_Store
 Thumbs.db
 *.log

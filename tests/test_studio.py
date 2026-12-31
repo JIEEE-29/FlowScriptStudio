@@ -338,6 +338,226 @@ def test_remote_agent_and_multi_runner() -> None:
         srv.server_close()
 
 
+def test_flybutter_gateway_and_runner() -> None:
+    import base64
+    import http.server
+    import socket
+    import threading
+    import cv2
+    import numpy as np
+    from core.flybutter_driver import FlyButterClient, FlyLanAgentDriver, extract_flow_params
+    from core.flybutter_runner import FlyButterRunner
+
+    # Build a synthetic 120x80 screen image containing a distinctive 20x20 colored square at (40, 30)
+    screen_img = np.full((80, 120, 3), 24, dtype=np.uint8)
+    cv2.rectangle(screen_img, (40, 30), (59, 49), (30, 210, 80), -1)
+    cv2.circle(screen_img, (50, 40), 5, (255, 255, 255), -1)
+    ok_enc, screen_buf = cv2.imencode(".png", screen_img)
+    assert ok_enc
+    screen_b64 = base64.b64encode(screen_buf.tobytes()).decode("ascii")
+
+    tpl_crop = screen_img[30:50, 40:60]
+    ok_tpl, tpl_buf = cv2.imencode(".png", tpl_crop)
+    assert ok_tpl
+    tpl_b64 = base64.b64encode(tpl_buf.tobytes()).decode("ascii")
+
+    state = {
+        "token": "fb_secret_tok",
+        "flows": [],
+        "pending_jobs": [],
+        "stop_ids": [],
+        "events": {},
+        "clicks": [],
+        "files_written": {},
+    }
+    lock = threading.Lock()
+
+    class MockFlyButterHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _send(self, code: int, obj: dict):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _auth_ok(self) -> bool:
+            return self.headers.get("X-Flow-Token") == state["token"]
+
+        def do_GET(self):
+            if not self._auth_ok():
+                return self._send(401, {"ok": False, "error": "unauthorized"})
+            if self.path.startswith("/p/flow.script/api/runner/ping"):
+                return self._send(200, {
+                    "ok": True,
+                    "agents": [{"id": "pc-01", "name": "MAIN-PC", "alias": "1号主力机", "online": True, "control": True}],
+                })
+            if self.path.startswith("/p/flow.script/api/runner/agents"):
+                return self._send(200, {
+                    "ok": True,
+                    "agents": [{"id": "pc-01", "name": "MAIN-PC", "alias": "1号主力机", "online": True, "control": True}],
+                })
+            if self.path.startswith("/p/flow.script/api/runner/poll"):
+                with lock:
+                    jobs = list(state["pending_jobs"])
+                    state["pending_jobs"].clear()
+                    stops = list(state["stop_ids"])
+                    state["stop_ids"].clear()
+                if not jobs and not stops:
+                    time.sleep(0.08)
+                return self._send(200, {"ok": True, "jobs": jobs, "stopIds": stops})
+            return self._send(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self):
+            if not self._auth_ok():
+                return self._send(401, {"ok": False, "error": "unauthorized"})
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+
+            if self.path == "/p/flow.script/api/runner/flows":
+                with lock:
+                    flow = {**body, "id": body.get("id") or "flow_uploaded_1"}
+                    state["flows"].append(flow)
+                return self._send(200, {"ok": True, "flow": flow})
+
+            if self.path.startswith("/p/flow.script/api/runner/job/") and self.path.endswith("/event"):
+                jid = self.path.split("/")[-2]
+                with lock:
+                    state["events"].setdefault(jid, []).append(body)
+                return self._send(200, {"ok": True})
+
+            if self.path == "/p/flow.script/api/runner/agent/pc-01/exec":
+                act = body.get("action")
+                p = body.get("params") or {}
+                if act == "ping":
+                    return self._send(200, {"ok": True, "hostname": "MAIN-PC", "screen_width": 120, "screen_height": 80})
+                if act == "snap":
+                    return self._send(200, {"ok": True, "png_b64": screen_b64, "left": 0, "top": 0, "width": 120, "height": 80})
+                if act == "input":
+                    with lock:
+                        state["clicks"].append(p)
+                    return self._send(200, {"ok": True})
+                if act == "file":
+                    with lock:
+                        state["files_written"][p.get("file_path")] = p.get("content", "")
+                    return self._send(200, {"ok": True, "content": p.get("content", "")})
+                return self._send(400, {"ok": False, "error": f"unsupported mock action {act}"})
+
+            return self._send(404, {"ok": False, "error": "not found"})
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), MockFlyButterHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        client = FlyButterClient(f"http://127.0.0.1:{port}", token="fb_secret_tok", runner_id="r_test", runner_name="TestRunner")
+        assert client.server.endswith("/p/flow.script")
+        ping_res = client.ping()
+        assert ping_res["ok"] and ping_res["agents"][0]["id"] == "pc-01"
+
+        graph = {
+            "name": "FlyButter端到端测试",
+            "nodes": [
+                {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+                {"id": "img", "type": "find_image", "label": "找绿色方块", "params": {
+                    "template_path": "assets/templates/target_btn.png",
+                    "confidence": 0.85,
+                    "timeout": 2.0,
+                    "region": "",
+                    "click_action": "left",
+                    "offset_x": 0,
+                    "offset_y": 0,
+                }},
+                {"id": "w", "type": "file_rw", "label": "写回结果", "params": {
+                    "mode": "write",
+                    "file_path": "out.txt",
+                    "content": "FOUND_{{账号}}@{{img_x}},{{img_y}}",
+                }},
+            ],
+            "edges": [
+                {"id": "e1", "from": "s", "fromPort": "out", "to": "img", "toPort": "in"},
+                {"id": "e2", "from": "img", "fromPort": "true", "to": "w", "toPort": "in"},
+            ],
+        }
+
+        params = extract_flow_params(graph)
+        assert [p["key"] for p in params] == ["账号"], params
+        up = client.upload_flow(graph, templates={"target_btn.png": tpl_b64})
+        assert up["ok"] and up["flow"]["id"] == "flow_uploaded_1"
+
+        # Test direct FlyLanAgentDriver ping
+        drv = FlyLanAgentDriver(client, "pc-01", "1号主力机")
+        assert drv.ping()["hostname"] == "MAIN-PC"
+
+        # Test background FlyButterRunner claiming job, matching template on controller PC, clicking, writing file, reporting run_end
+        runner = FlyButterRunner()
+        ok, _ = runner.start(client)
+        assert ok
+        try:
+            with lock:
+                state["pending_jobs"].append({
+                    "job": {"id": "job_e2e_1", "flowId": "flow_uploaded_1", "flowName": graph["name"], "agentId": "pc-01", "agentName": "1号主力机", "vars": {"账号": "user_888"}},
+                    "graph": graph,
+                    "templates": {"target_btn.png": tpl_b64},
+                })
+            done_ev = None
+            for _ in range(80):
+                with lock:
+                    evs = state["events"].get("job_e2e_1", [])
+                    done_ev = next((e for e in evs if e.get("type") == "run_end"), None)
+                if done_ev:
+                    break
+                time.sleep(0.05)
+            assert done_ev and done_ev.get("status") == "completed", state["events"]
+            assert state["files_written"].get("out.txt") == "FOUND_user_888@50,40", state["files_written"]
+            assert len(state["clicks"]) == 1 and state["clicks"][0]["x"] == 50 and state["clicks"][0]["y"] == 40
+
+            # Test live stopIds cancellation on a long sleep flow
+            long_graph = {
+                "name": "LongWait",
+                "nodes": [
+                    {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+                    {"id": "wt", "type": "delay", "label": "Sleep30", "params": {"seconds": 30}},
+                ],
+                "edges": [{"id": "e1", "from": "s", "fromPort": "out", "to": "wt", "toPort": "in"}],
+            }
+            with lock:
+                state["pending_jobs"].append({
+                    "job": {"id": "job_stop_1", "flowId": "f2", "flowName": "LongWait", "agentId": "pc-01", "agentName": "1号主力机", "vars": {}},
+                    "graph": long_graph,
+                })
+            for _ in range(40):
+                if "job_stop_1" in runner.status()["active_job_ids"]:
+                    break
+                time.sleep(0.05)
+            assert "job_stop_1" in runner.status()["active_job_ids"]
+
+            with lock:
+                state["stop_ids"].append("job_stop_1")
+            stop_ev = None
+            for _ in range(60):
+                with lock:
+                    evs = state["events"].get("job_stop_1", [])
+                    stop_ev = next((e for e in evs if e.get("type") == "run_end"), None)
+                if stop_ev:
+                    break
+                time.sleep(0.05)
+            assert stop_ev and stop_ev.get("status") == "stopped", state["events"].get("job_stop_1")
+            print("[PASS] FlyButter gateway + FlyLanAgentDriver (OpenCV template match) + FlyButterRunner (dispatch & stop) verified!")
+        finally:
+            runner.stop()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_vision_and_system_imports()
     test_compile_demo_flows()
@@ -347,5 +567,6 @@ if __name__ == "__main__":
     test_process_and_external_txt()
     test_while_and_break_loop()
     test_remote_agent_and_multi_runner()
+    test_flybutter_gateway_and_runner()
     test_flask_api_and_live_runtime()
     print("\nALL TESTS PASSED!")

@@ -46,15 +46,16 @@
         <div class="btn-group">
           <button id="btnExportPy" class="btn btn-secondary" title="编译并导出独立 .py 脚本">导出 .py</button>
           <button id="btnExportExe" class="btn btn-secondary" title="使用 PyInstaller 打包为独立 .exe">打包 .exe</button>
+          <button id="btnPushFlyButter" class="btn btn-secondary" title="一键推送当前流程和找图模板到 FlyButter 自动脚本插件">推到 FlyButter</button>
         </div>
 
         <div class="divider-v"></div>
 
         <div class="target-selector">
-          <select id="targetSelect" class="select-compact select-target" title="选择流程运行目标（本机或局域网远程电脑）">
+          <select id="targetSelect" class="select-compact select-target" title="选择流程运行目标（本机、FlyLan 在线电脑或手动主机）">
             <option value="">本机执行</option>
           </select>
-          <button id="btnManageTargets" class="btn btn-icon" title="管理远程被控电脑（FlowAgent / FlyLan）"></button>
+          <button id="btnManageTargets" class="btn btn-icon btn-target-mgr" title="管理 FlyButter / FlyLan 联动与局域网被控机"></button>
         </div>
 
         <button id="btnRunToggle" class="btn btn-run" title="运行当前流程 (F5) · 急停 (F10)">
@@ -187,16 +188,58 @@
     <div id="windowDialogList" class="dialog-list"></div>
   </dialog>
 
-  <!-- Remote Targets Manager Dialog -->
+  <!-- Remote Targets & FlyButter Link Dialog -->
   <dialog id="targetDialog" class="studio-dialog studio-dialog-wide">
     <div class="dialog-header">
-      <h3>局域网远程被控电脑（零 OCR 极轻执行）</h3>
+      <h3>远程联动与副机执行器（FlyButter + FlyLan）</h3>
       <button id="btnCloseTargetDialog" class="btn btn-xs btn-ghost">关闭</button>
     </div>
-    <div class="target-dialog-body">
+    <div class="dialog-tabs" id="targetDialogTabs">
+      <button type="button" class="dialog-tab active" data-dtab="flybutter">FlyButter / FlyLan 联动（推荐）</button>
+      <button type="button" class="dialog-tab" data-dtab="manual">手动 FlowAgent 主机</button>
+    </div>
+
+    <!-- Tab 1: FlyButter + FlyLan -->
+    <div id="dtab-flybutter" class="target-dialog-body">
+      <div class="fb-runner-bar">
+        <div class="fb-runner-info">
+          <span class="status-dot" id="fbRunnerDot"></span>
+          <span id="fbRunnerStatusText">副机执行器未启动</span>
+        </div>
+        <div class="fb-runner-actions">
+          <button id="btnToggleFbRunner" type="button" class="btn btn-xs btn-secondary">启动副机执行器</button>
+          <button id="btnDialogPushFlow" type="button" class="btn btn-xs btn-ghost">推送当前流程</button>
+        </div>
+      </div>
+
+      <div class="target-form" style="margin-bottom:10px;">
+        <div class="target-form-title">连接 FlyButter「自动脚本」插件（粘贴网页中提供的接口地址与令牌）</div>
+        <div class="target-form-grid fb-grid">
+          <input id="inpFbServer" type="text" class="field-input" placeholder="接口地址（如 https://你的中心/p/flow.script）" />
+          <input id="inpFbToken" type="text" class="field-input" placeholder="执行器令牌 Token" />
+          <input id="inpFbName" type="text" class="field-input" placeholder="本副机名称（如 办公室副机）" />
+        </div>
+        <div class="target-form-actions">
+          <label class="fb-auto-chk">
+            <input id="chkFbAutoRunner" type="checkbox" />
+            打开本软件时自动启动后台副机执行器
+          </label>
+          <button id="btnSaveFbConfig" type="button" class="btn btn-run" style="height:29px;padding:0 12px;">保存并连接</button>
+        </div>
+      </div>
+
+      <div class="fb-agents-head">
+        <span>FlyLan 在线电脑（无需填局域网 IP，直接选用或由网页批量下发）</span>
+        <button id="btnRefreshFbAgents" type="button" class="btn btn-xs btn-ghost">刷新</button>
+      </div>
+      <div id="fbAgentList" class="dialog-list" style="max-height:200px;padding:0;"></div>
+    </div>
+
+    <!-- Tab 2: Standalone Manual FlowAgent Hosts -->
+    <div id="dtab-manual" class="target-dialog-body hidden">
       <div id="targetList" class="dialog-list" style="max-height:220px;padding:0 0 10px;"></div>
       <div class="target-form">
-        <div class="target-form-title">添加被控机</div>
+        <div class="target-form-title">添加独立 FlowAgent 被控机（不依赖 FlyButter）</div>
         <div class="target-form-grid">
           <input id="inpTargetName" type="text" class="field-input" placeholder="主机名称（如 1号主力机）" />
           <input id="inpTargetUrl" type="text" class="field-input" placeholder="地址（如 http://192.168.1.50:19876）" />

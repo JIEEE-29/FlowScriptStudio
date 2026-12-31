@@ -130,9 +130,13 @@ def populate_portable_extras() -> None:
         "   - F10 : 全局紧急停止（任何窗口下生效）\r\n"
         "   - Ctrl+S : 保存流程到 flows/ 目录\r\n"
         "   - 右键画布 : 快速搜索插入节点\r\n\r\n"
-        "5. 命令行静默运行单个流程（可用于定时任务/一键双击）：\r\n"
+        "5. FlyButter + FlyLan 联动模式（局域网副机执行器，零占主力机与云服务器 CPU）：\r\n"
+        "   - 在界面顶部点击主机图标 -> 填入 FlyButter「自动脚本」插件地址与令牌，打开后台副机执行器。\r\n"
+        "   - 或无界面命令行常驻运行：\r\n"
+        "     FlowScriptStudio.exe --flybutter-runner --fb-server \"https://你的中心/p/flow.script\" --fb-token \"你的令牌\"\r\n\r\n"
+        "6. 命令行静默运行单个流程（可用于定时任务/一键双击）：\r\n"
         "   FlowScriptStudio.exe --run-flow flows\\demo_notepad.json\r\n\r\n"
-        "6. 如需浏览器模式打开：\r\n"
+        "7. 如需浏览器模式打开：\r\n"
         "   FlowScriptStudio.exe --web\r\n",
         encoding="utf-8",
     )
