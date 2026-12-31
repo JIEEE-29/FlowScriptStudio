@@ -36,7 +36,14 @@ from core import actions
 from core.compiler import compile_graph_to_python
 from core.exporter import EXPORTS_DIR, build_standalone_exe, export_python_script
 from core.paths import APP_DIR, FLOWS_DIR, IS_FROZEN, TEMPLATES_DIR, WEB_DIR
-from core.runtime import FlowRuntime
+from core.remote_driver import (
+    RemoteDriver,
+    build_driver_from_spec,
+    load_saved_targets,
+    normalize_url,
+    save_targets,
+)
+from core.runtime import FlowRuntime, MultiJobManager
 from core.schema import get_schema_payload
 
 BASE_DIR = APP_DIR
@@ -48,7 +55,32 @@ EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 app = Flask(__name__, static_folder=str(WEB_DIR), static_url_path="")
 app.json.sort_keys = False
 runtime = FlowRuntime()
+job_manager = MultiJobManager()
 _MAIN_WINDOW: Any = None
+
+
+def _resolve_target_dict(target_spec: Any = None) -> dict[str, Any] | None:
+    if isinstance(target_spec, dict) and target_spec.get("url"):
+        return target_spec
+    if isinstance(target_spec, str) and target_spec.strip():
+        tid = target_spec.strip()
+        for t in load_saved_targets():
+            if t.get("id") == tid:
+                return t
+        if tid.startswith(("http://", "https://")) or ":" in tid:
+            return {"name": tid, "url": tid, "token": ""}
+    return None
+
+
+def _driver_from_query() -> RemoteDriver | None:
+    tid = request.args.get("targetId", "").strip()
+    turl = request.args.get("targetUrl", "").strip()
+    ttok = request.args.get("targetToken", "").strip()
+    if turl:
+        return build_driver_from_spec({"url": turl, "token": ttok})
+    if tid:
+        return build_driver_from_spec(_resolve_target_dict(tid))
+    return None
 
 
 def _safe_filename(name: str) -> str:
@@ -130,9 +162,98 @@ def api_compile():
 
 @app.route("/api/run", methods=["POST"])
 def api_run():
-    graph = request.get_json(force=True) or {}
-    ok, msg = runtime.start(graph)
+    payload = request.get_json(force=True) or {}
+    if "graph" in payload and isinstance(payload["graph"], dict):
+        graph = payload["graph"]
+        target = _resolve_target_dict(payload.get("target") or payload.get("targetId"))
+        initial_vars = payload.get("vars") if isinstance(payload.get("vars"), dict) else None
+    else:
+        graph = payload
+        target = None
+        initial_vars = None
+    driver = build_driver_from_spec(target)
+    ok, msg = runtime.start(graph, driver=driver, initial_vars=initial_vars)
     return jsonify({"ok": ok, "message": msg}), (200 if ok else 409)
+
+
+@app.route("/api/targets", methods=["GET"])
+def api_list_targets():
+    return jsonify({"ok": True, "targets": load_saved_targets()})
+
+
+@app.route("/api/targets", methods=["POST"])
+def api_save_target():
+    payload = request.get_json(force=True) or {}
+    name = (payload.get("name") or "").strip()
+    url = normalize_url(str(payload.get("url") or ""))
+    token = str(payload.get("token") or "").strip()
+    if not url:
+        return jsonify({"ok": False, "error": "请填写被控机地址，如 http://192.168.1.50:19876"}), 400
+    tid = (payload.get("id") or "").strip() or f"pc_{int(time.time() * 1000)}"
+    targets = load_saved_targets()
+    entry = {"id": tid, "name": name or url, "url": url, "token": token}
+    replaced = False
+    for idx, t in enumerate(targets):
+        if t.get("id") == tid:
+            targets[idx] = entry
+            replaced = True
+            break
+    if not replaced:
+        targets.append(entry)
+    save_targets(targets)
+    return jsonify({"ok": True, "target": entry, "targets": targets})
+
+
+@app.route("/api/targets/<tid>", methods=["DELETE"])
+def api_delete_target(tid: str):
+    targets = [t for t in load_saved_targets() if t.get("id") != tid]
+    save_targets(targets)
+    return jsonify({"ok": True, "targets": targets})
+
+
+@app.route("/api/targets/ping", methods=["POST"])
+def api_ping_target():
+    payload = request.get_json(force=True) or {}
+    target = _resolve_target_dict(payload.get("target") or payload.get("id") or payload)
+    drv = build_driver_from_spec(target)
+    if not drv:
+        return jsonify({"ok": False, "error": "缺少远程主机地址"}), 400
+    try:
+        info = drv.ping()
+        return jsonify({"ok": True, **info})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+
+
+@app.route("/api/runner/start", methods=["POST"])
+def api_runner_start():
+    """Concurrent multi-machine runner endpoint (also callable directly from FlyButter)."""
+    payload = request.get_json(force=True) or {}
+    graph = payload.get("graph")
+    if not isinstance(graph, dict):
+        fid = payload.get("flowId") or payload.get("flow")
+        if not fid:
+            return jsonify({"ok": False, "error": "请提供 flowId 或 graph"}), 400
+        p = FLOWS_DIR / f"{_safe_filename(str(fid))}.json"
+        if not p.exists():
+            return jsonify({"ok": False, "error": f"流程不存在: {fid}"}), 404
+        graph = json.loads(p.read_text(encoding="utf-8-sig"))
+    target = _resolve_target_dict(payload.get("target") or payload.get("targetId"))
+    drv = build_driver_from_spec(target)
+    initial_vars = payload.get("vars") if isinstance(payload.get("vars"), dict) else None
+    job_id = job_manager.start_job(graph, driver=drv, initial_vars=initial_vars)
+    return jsonify({"ok": True, "jobId": job_id})
+
+
+@app.route("/api/runner/jobs", methods=["GET"])
+def api_runner_jobs():
+    return jsonify({"ok": True, "jobs": job_manager.list_jobs()})
+
+
+@app.route("/api/runner/stop/<job_id>", methods=["POST"])
+def api_runner_stop(job_id: str):
+    stopped = job_manager.stop_job(job_id)
+    return jsonify({"ok": True, "stopped": stopped})
 
 
 @app.route("/api/stop", methods=["POST"])
@@ -165,7 +286,8 @@ def api_events():
 @app.route("/api/windows", methods=["GET"])
 def api_windows():
     try:
-        wins = actions.list_open_windows()
+        drv = _driver_from_query()
+        wins = drv.list_open_windows() if drv else actions.list_open_windows()
         wins = [w for w in wins if "FlowScript Studio" not in w["title"]]
         return jsonify({"ok": True, "windows": wins})
     except Exception as exc:
@@ -175,7 +297,8 @@ def api_windows():
 @app.route("/api/processes", methods=["GET"])
 def api_processes():
     try:
-        procs = actions.list_running_processes()
+        drv = _driver_from_query()
+        procs = drv.list_running_processes() if drv else actions.list_running_processes()
         return jsonify({"ok": True, "processes": procs})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc), "processes": []})
@@ -241,8 +364,22 @@ def api_screen_tool(mode: str):
     if mode not in ("pick_point", "pick_color", "capture_region", "capture_template"):
         return jsonify({"ok": False, "error": f"不支持的拾取模式: {mode}"}), 400
 
+    payload = request.get_json(silent=True) or {}
+    target = _resolve_target_dict(payload.get("target") or payload.get("targetId"))
+    drv = build_driver_from_spec(target)
+
+    remote_img_file: Path | None = None
     minimized = False
-    if _MAIN_WINDOW is not None:
+    if drv is not None:
+        try:
+            png_bytes, _, _, _, _ = drv.snap_png_bytes(None)
+            img_fd, img_path = tempfile.mkstemp(prefix="fss_remote_", suffix=".png")
+            os.close(img_fd)
+            remote_img_file = Path(img_path)
+            remote_img_file.write_bytes(png_bytes)
+        except Exception as exc:
+            return jsonify({"ok": False, "cancelled": True, "error": f"获取远程画面失败: {exc}"})
+    elif _MAIN_WINDOW is not None:
         try:
             _MAIN_WINDOW.minimize()
             minimized = True
@@ -260,6 +397,8 @@ def api_screen_tool(mode: str):
         cmd = [sys.executable, "-m", "core.screen_tools", mode]
     if mode == "capture_template":
         cmd.append(str(TEMPLATES_DIR))
+    if remote_img_file is not None:
+        cmd.extend(["--image", str(remote_img_file)])
     cmd.extend(["--out-file", str(out_file)])
 
     try:
@@ -284,6 +423,11 @@ def api_screen_tool(mode: str):
             out_file.unlink(missing_ok=True)
         except Exception:
             pass
+        if remote_img_file is not None:
+            try:
+                remote_img_file.unlink(missing_ok=True)
+            except Exception:
+                pass
         if minimized and _MAIN_WINDOW is not None:
             try:
                 _MAIN_WINDOW.restore()
@@ -322,13 +466,13 @@ def _pick_free_port(preferred: int = 18765) -> int:
         return s.getsockname()[1]
 
 
-def _start_flask(port: int) -> None:
+def _start_flask(port: int, host: str = "127.0.0.1") -> None:
     import logging
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
-    app.run(host="127.0.0.1", port=port, debug=False, threaded=True, use_reloader=False)
+    app.run(host=host, port=port, debug=False, threaded=True, use_reloader=False)
 
 
-def _run_flow_headless(flow_path: str) -> int:
+def _run_flow_headless(flow_path: str, target_url: str = "", target_token: str = "") -> int:
     p = Path(flow_path)
     if not p.is_absolute():
         p = APP_DIR / p
@@ -336,8 +480,9 @@ def _run_flow_headless(flow_path: str) -> int:
         print(f"[ERROR] Flow file not found: {p}", file=sys.stderr)
         return 1
     graph = json.loads(p.read_text(encoding="utf-8-sig"))
+    drv = build_driver_from_spec({"url": target_url, "token": target_token}) if target_url else None
     q = runtime.subscribe()
-    ok, msg = runtime.start(graph)
+    ok, msg = runtime.start(graph, driver=drv)
     if not ok:
         print(f"[ERROR] {msg}", file=sys.stderr)
         return 1
@@ -369,17 +514,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="FlowScript Studio")
     parser.add_argument("--web", action="store_true", help="Run in browser mode instead of native desktop window")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser in --web mode")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Host to bind (use 0.0.0.0 for LAN runner API)")
     parser.add_argument("--port", type=int, default=0, help="Port to bind")
     parser.add_argument("--run-flow", type=str, default="", help="Run a saved flow JSON file headlessly and exit")
+    parser.add_argument("--target", type=str, default="", help="Remote FlowAgent URL when using --run-flow")
+    parser.add_argument("--token", type=str, default="", help="Remote FlowAgent token when using --run-flow")
     args = parser.parse_args()
 
     if args.run_flow:
-        sys.exit(_run_flow_headless(args.run_flow))
+        sys.exit(_run_flow_headless(args.run_flow, args.target, args.token))
 
     port = args.port if args.port > 0 else _pick_free_port()
     url = f"http://127.0.0.1:{port}"
 
-    server_thread = threading.Thread(target=_start_flask, args=(port,), daemon=True)
+    server_thread = threading.Thread(target=_start_flask, args=(port, args.host), daemon=True)
     server_thread.start()
 
     for _ in range(40):

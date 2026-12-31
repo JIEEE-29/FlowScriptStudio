@@ -389,17 +389,27 @@ NODE_SCHEMAS = {
         "title": "控制窗口",
         "category": "window",
         "icon": "app-window",
-        "description": "按标题关键词查找 Windows 窗口并激活、最大化、调整位置或关闭",
+        "description": "按窗口标题或进程名查找 Windows 窗口，支持置顶、始终置顶、检测最前方、最大化或关闭",
         "inputs": [{"id": "in", "label": "触发"}],
         "outputs": [
-            {"id": "true", "label": "找到", "kind": "true"},
-            {"id": "false", "label": "未找到", "kind": "false"},
+            {"id": "true", "label": "找到/成立", "kind": "true"},
+            {"id": "false", "label": "未找到/不成立", "kind": "false"},
         ],
-        "tools": [{"action": "pick_window", "label": "选择当前打开窗口"}],
+        "tools": [
+            {"action": "pick_window", "label": "选择当前打开窗口"},
+            {"action": "pick_process_for_win", "label": "按进程选择"},
+        ],
         "fields": [
-            {"key": "title_keyword", "label": "窗口标题关键词", "type": "text", "default": "记事本", "placeholder": "支持部分匹配"},
+            {"key": "match_by", "label": "匹配方式", "type": "select", "default": "title", "options": [
+                {"value": "title", "label": "按窗口标题关键词"},
+                {"value": "process", "label": "按进程名（如 WeChat.exe）"},
+            ]},
+            {"key": "title_keyword", "label": "窗口标题或进程名", "type": "text", "default": "记事本", "placeholder": "支持部分标题或进程名"},
             {"key": "action", "label": "窗口操作", "type": "select", "default": "activate", "options": [
                 {"value": "activate", "label": "激活并置顶"},
+                {"value": "topmost", "label": "始终置顶（钉在最上方）"},
+                {"value": "untopmost", "label": "取消始终置顶"},
+                {"value": "is_foreground", "label": "仅检测当前是否在最前方"},
                 {"value": "maximize", "label": "最大化"},
                 {"value": "minimize", "label": "最小化"},
                 {"value": "restore", "label": "还原"},

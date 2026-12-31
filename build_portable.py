@@ -91,7 +91,7 @@ def populate_portable_extras() -> None:
     print("[2/3] Copying starter flows, icon, and portable helper scripts ...")
     flows_dst = PORTABLE_DIR / "flows"
     flows_dst.mkdir(parents=True, exist_ok=True)
-    for f in (ROOT / "flows").glob("*.json"):
+    for f in (ROOT / "flows").glob("demo_*.json"):
         shutil.copy2(f, flows_dst / f.name)
 
     (PORTABLE_DIR / "assets" / "templates").mkdir(parents=True, exist_ok=True)

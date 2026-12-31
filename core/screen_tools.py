@@ -38,54 +38,84 @@ def _capture_primary_screen():
         return img, mon["left"], mon["top"], mon["width"], mon["height"]
 
 
-def run_point_or_color_picker(with_color: bool = False) -> dict:
-    import tkinter as tk
-    from PIL import ImageTk
+def _load_screen_image(image_path: str | None = None):
+    if image_path:
+        from PIL import Image
+        img = Image.open(image_path).convert("RGB")
+        return img, 0, 0, img.width, img.height
+    return _capture_primary_screen()
 
-    time.sleep(0.22)  # allow main app window to hide/minimize first
-    img, ox, oy, w, h = _capture_primary_screen()
+
+def run_point_or_color_picker(with_color: bool = False, image_path: str | None = None) -> dict:
+    import tkinter as tk
+    from PIL import Image, ImageTk
+
+    if not image_path:
+        time.sleep(0.22)  # allow main app window to hide/minimize first
+    src_img, ox, oy, orig_w, orig_h = _load_screen_image(image_path)
     result: dict = {"cancelled": True}
 
     root = tk.Tk()
+    scr_w = root.winfo_screenwidth()
+    scr_h = root.winfo_screenheight()
+
+    # If picking from a remote PC image of different resolution, fit neatly to local screen and map coordinates back 1:1
+    if image_path and (orig_w > scr_w or orig_h > scr_h):
+        scale = min(scr_w / orig_w, scr_h / orig_h)
+        disp_w, disp_h = max(1, int(orig_w * scale)), max(1, int(orig_h * scale))
+        disp_img = src_img.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
+        win_x, win_y = (scr_w - disp_w) // 2, (scr_h - disp_h) // 2
+    else:
+        scale = 1.0
+        disp_w, disp_h = orig_w, orig_h
+        disp_img = src_img
+        win_x, win_y = ox, oy
+
     root.overrideredirect(True)
     root.attributes("-topmost", True)
-    root.geometry(f"{w}x{h}+{ox}+{oy}")
+    root.geometry(f"{disp_w}x{disp_h}+{win_x}+{win_y}")
     root.configure(cursor="crosshair")
 
-    canvas = tk.Canvas(root, width=w, height=h, highlightthickness=0, bd=0)
+    canvas = tk.Canvas(root, width=disp_w, height=disp_h, highlightthickness=0, bd=0)
     canvas.pack(fill="both", expand=True)
 
-    tk_img = ImageTk.PhotoImage(img)
+    tk_img = ImageTk.PhotoImage(disp_img)
     canvas.create_image(0, 0, anchor="nw", image=tk_img)
 
-    hline = canvas.create_line(0, -10, w, -10, fill="#38bdf8", width=1, dash=(4, 4))
-    vline = canvas.create_line(-10, 0, -10, h, fill="#38bdf8", width=1, dash=(4, 4))
+    hline = canvas.create_line(0, -10, disp_w, -10, fill="#38bdf8", width=1, dash=(4, 4))
+    vline = canvas.create_line(-10, 0, -10, disp_h, fill="#38bdf8", width=1, dash=(4, 4))
 
-    # Top hint banner
+    prefix = "[远程画面] " if image_path else ""
     banner_text = (
-        "左键点击拾取坐标与像素颜色  |  右键或 ESC 取消"
+        f"{prefix}左键点击拾取坐标与像素颜色  |  右键或 ESC 取消"
         if with_color
-        else "左键点击拾取屏幕坐标  |  右键或 ESC 取消"
+        else f"{prefix}左键点击拾取屏幕坐标  |  右键或 ESC 取消"
     )
-    canvas.create_rectangle(w // 2 - 210, 14, w // 2 + 210, 48, fill="#0f1115", outline="#38bdf8", width=1)
-    canvas.create_text(w // 2, 31, text=banner_text, fill="#f8fafc", font=("Microsoft YaHei UI", 10, "bold"))
+    canvas.create_rectangle(disp_w // 2 - 230, 14, disp_w // 2 + 230, 48, fill="#0f1115", outline="#38bdf8", width=1)
+    canvas.create_text(disp_w // 2, 31, text=banner_text, fill="#f8fafc", font=("Microsoft YaHei UI", 10, "bold"))
 
     hud_bg = canvas.create_rectangle(0, 0, 0, 0, fill="#0f1115", outline="#475569", width=1)
     swatch = canvas.create_rectangle(0, 0, 0, 0, fill="#ffffff", outline="#e2e8f0", width=1)
     hud_txt = canvas.create_text(0, 0, text="", fill="#f8fafc", anchor="w", font=("Consolas", 10, "bold"))
 
+    def map_pt(ex: int, ey: int) -> tuple[int, int]:
+        rx = max(0, min(orig_w - 1, int(round(ex / scale))))
+        ry = max(0, min(orig_h - 1, int(round(ey / scale))))
+        return rx, ry
+
     def on_move(event):
-        px = max(0, min(w - 1, event.x))
-        py = max(0, min(h - 1, event.y))
-        canvas.coords(hline, 0, py, w, py)
-        canvas.coords(vline, px, 0, px, h)
+        px = max(0, min(disp_w - 1, event.x))
+        py = max(0, min(disp_h - 1, event.y))
+        canvas.coords(hline, 0, py, disp_w, py)
+        canvas.coords(vline, px, 0, px, disp_h)
 
-        r, g, b = img.getpixel((px, py))
+        rx, ry = map_pt(px, py)
+        r, g, b = src_img.getpixel((rx, ry))
         hex_c = f"#{r:02X}{g:02X}{b:02X}"
-        label = f"({ox + px}, {oy + py})  {hex_c}" if with_color else f"X: {ox + px}   Y: {oy + py}"
+        label = f"({ox + rx}, {oy + ry})  {hex_c}" if with_color else f"X: {ox + rx}   Y: {oy + ry}"
 
-        bx = px + 18 if px + 220 < w else px - 220
-        by = py + 18 if py + 50 < h else py - 50
+        bx = px + 18 if px + 220 < disp_w else px - 220
+        by = py + 18 if py + 50 < disp_h else py - 50
         box_w = 205 if with_color else 150
         canvas.coords(hud_bg, bx, by, bx + box_w, by + 30)
         if with_color:
@@ -98,14 +128,13 @@ def run_point_or_color_picker(with_color: bool = False) -> dict:
         canvas.itemconfig(hud_txt, text=label)
 
     def on_click(event):
-        px = max(0, min(w - 1, event.x))
-        py = max(0, min(h - 1, event.y))
-        r, g, b = img.getpixel((px, py))
+        rx, ry = map_pt(event.x, event.y)
+        r, g, b = src_img.getpixel((rx, ry))
         result.clear()
         result.update({
             "cancelled": False,
-            "x": ox + px,
-            "y": oy + py,
+            "x": ox + rx,
+            "y": oy + ry,
             "color": f"#{r:02X}{g:02X}{b:02X}",
         })
         root.destroy()
@@ -122,34 +151,51 @@ def run_point_or_color_picker(with_color: bool = False) -> dict:
     return result
 
 
-def run_region_or_template_capture(save_dir: str | None = None) -> dict:
+def run_region_or_template_capture(save_dir: str | None = None, image_path: str | None = None) -> dict:
     import tkinter as tk
-    from PIL import ImageEnhance, ImageTk
+    from PIL import Image, ImageEnhance, ImageTk
 
-    time.sleep(0.22)
-    orig_img, ox, oy, w, h = _capture_primary_screen()
-    dim_img = ImageEnhance.Brightness(orig_img).enhance(0.55)
+    if not image_path:
+        time.sleep(0.22)
+    orig_img, ox, oy, orig_w, orig_h = _load_screen_image(image_path)
     result: dict = {"cancelled": True}
 
     root = tk.Tk()
+    scr_w = root.winfo_screenwidth()
+    scr_h = root.winfo_screenheight()
+
+    if image_path and (orig_w > scr_w or orig_h > scr_h):
+        scale = min(scr_w / orig_w, scr_h / orig_h)
+        disp_w, disp_h = max(1, int(orig_w * scale)), max(1, int(orig_h * scale))
+        disp_orig = orig_img.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
+        win_x, win_y = (scr_w - disp_w) // 2, (scr_h - disp_h) // 2
+    else:
+        scale = 1.0
+        disp_w, disp_h = orig_w, orig_h
+        disp_orig = orig_img
+        win_x, win_y = ox, oy
+
+    dim_img = ImageEnhance.Brightness(disp_orig).enhance(0.55)
+
     root.overrideredirect(True)
     root.attributes("-topmost", True)
-    root.geometry(f"{w}x{h}+{ox}+{oy}")
+    root.geometry(f"{disp_w}x{disp_h}+{win_x}+{win_y}")
     root.configure(cursor="crosshair")
 
-    canvas = tk.Canvas(root, width=w, height=h, highlightthickness=0, bd=0)
+    canvas = tk.Canvas(root, width=disp_w, height=disp_h, highlightthickness=0, bd=0)
     canvas.pack(fill="both", expand=True)
 
     tk_dim = ImageTk.PhotoImage(dim_img)
     canvas.create_image(0, 0, anchor="nw", image=tk_dim)
 
+    prefix = "[远程画面] " if image_path else ""
     banner_text = (
-        "按住鼠标左键框选要截取的模板图  |  右键或 ESC 取消"
+        f"{prefix}按住鼠标左键框选要截取的模板图  |  右键或 ESC 取消"
         if save_dir
-        else "按住鼠标左键框选屏幕识别区域  |  右键或 ESC 取消"
+        else f"{prefix}按住鼠标左键框选屏幕识别区域  |  右键或 ESC 取消"
     )
-    canvas.create_rectangle(w // 2 - 225, 14, w // 2 + 225, 48, fill="#0f1115", outline="#f59e0b", width=1)
-    canvas.create_text(w // 2, 31, text=banner_text, fill="#f8fafc", font=("Microsoft YaHei UI", 10, "bold"))
+    canvas.create_rectangle(disp_w // 2 - 240, 14, disp_w // 2 + 240, 48, fill="#0f1115", outline="#f59e0b", width=1)
+    canvas.create_text(disp_w // 2, 31, text=banner_text, fill="#f8fafc", font=("Microsoft YaHei UI", 10, "bold"))
 
     state = {"dragging": False, "sx": 0, "sy": 0, "crop_tk": None}
     crop_item = canvas.create_image(0, 0, anchor="nw")
@@ -166,46 +212,52 @@ def run_region_or_template_capture(save_dir: str | None = None) -> dict:
     def on_drag(event):
         if not state["dragging"]:
             return
-        x1, x2 = sorted((max(0, min(w, state["sx"])), max(0, min(w, event.x))))
-        y1, y2 = sorted((max(0, min(h, state["sy"])), max(0, min(h, event.y))))
+        x1, x2 = sorted((max(0, min(disp_w, state["sx"])), max(0, min(disp_w, event.x))))
+        y1, y2 = sorted((max(0, min(disp_h, state["sy"])), max(0, min(disp_h, event.y))))
         cw, ch = x2 - x1, y2 - y1
         if cw > 2 and ch > 2:
-            cropped = orig_img.crop((x1, y1, x2, y2))
+            cropped = disp_orig.crop((x1, y1, x2, y2))
             state["crop_tk"] = ImageTk.PhotoImage(cropped)
             canvas.coords(crop_item, x1, y1)
             canvas.itemconfig(crop_item, image=state["crop_tk"])
         canvas.coords(rect_item, x1, y1, x2, y2)
+        rx1, ry1 = int(round(x1 / scale)), int(round(y1 / scale))
+        rcw, rch = max(1, int(round(cw / scale))), max(1, int(round(ch / scale)))
         ty = y1 - 28 if y1 > 34 else y2 + 6
         tx = x1
         canvas.coords(size_bg, tx, ty, tx + 175, ty + 24)
         canvas.coords(size_txt, tx + 8, ty + 12)
         canvas.itemconfig(size_bg, state="normal")
-        canvas.itemconfig(size_txt, state="normal", text=f"{ox + x1},{oy + y1}  {cw}x{ch}")
+        canvas.itemconfig(size_txt, state="normal", text=f"{ox + rx1},{oy + ry1}  {rcw}x{rch}")
 
     def on_release(event):
         if not state["dragging"]:
             return
         state["dragging"] = False
-        x1, x2 = sorted((max(0, min(w, state["sx"])), max(0, min(w, event.x))))
-        y1, y2 = sorted((max(0, min(h, state["sy"])), max(0, min(h, event.y))))
-        cw, ch = x2 - x1, y2 - y1
-        if cw < 6 or ch < 6:
+        x1, x2 = sorted((max(0, min(disp_w, state["sx"])), max(0, min(disp_w, event.x))))
+        y1, y2 = sorted((max(0, min(disp_h, state["sy"])), max(0, min(disp_h, event.y))))
+        if (x2 - x1) < 6 or (y2 - y1) < 6:
             root.destroy()
             return
+        rx1 = max(0, min(orig_w - 1, int(round(x1 / scale))))
+        ry1 = max(0, min(orig_h - 1, int(round(y1 / scale))))
+        rx2 = max(rx1 + 1, min(orig_w, int(round(x2 / scale))))
+        ry2 = max(ry1 + 1, min(orig_h, int(round(y2 / scale))))
+        rcw, rch = rx2 - rx1, ry2 - ry1
         data = {
             "cancelled": False,
-            "x": ox + x1,
-            "y": oy + y1,
-            "w": cw,
-            "h": ch,
-            "region": f"{ox + x1},{oy + y1},{cw},{ch}",
+            "x": ox + rx1,
+            "y": oy + ry1,
+            "w": rcw,
+            "h": rch,
+            "region": f"{ox + rx1},{oy + ry1},{rcw},{rch}",
         }
         if save_dir:
             out_dir = Path(save_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
             fname = f"tpl_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:19]}.png"
             out_path = out_dir / fname
-            orig_img.crop((x1, y1, x2, y2)).save(out_path, format="PNG")
+            orig_img.crop((rx1, ry1, rx2, ry2)).save(out_path, format="PNG")
             data["template_path"] = f"assets/templates/{fname}"
             data["filename"] = fname
         result.clear()
@@ -249,11 +301,15 @@ def run_pick_txt_file(initial_dir: str | None = None) -> dict:
 def run_cli(argv: list[str]) -> None:
     _enable_dpi_awareness()
     out_file: str | None = None
+    image_path: str | None = None
     positional: list[str] = []
     i = 0
     while i < len(argv):
         if argv[i] == "--out-file" and i + 1 < len(argv):
             out_file = argv[i + 1]
+            i += 2
+        elif argv[i] == "--image" and i + 1 < len(argv):
+            image_path = argv[i + 1]
             i += 2
         else:
             positional.append(argv[i])
@@ -264,14 +320,14 @@ def run_cli(argv: list[str]) -> None:
     else:
         mode = positional[0]
         if mode == "pick_point":
-            res = run_point_or_color_picker(with_color=False)
+            res = run_point_or_color_picker(with_color=False, image_path=image_path)
         elif mode == "pick_color":
-            res = run_point_or_color_picker(with_color=True)
+            res = run_point_or_color_picker(with_color=True, image_path=image_path)
         elif mode == "capture_region":
-            res = run_region_or_template_capture(save_dir=None)
+            res = run_region_or_template_capture(save_dir=None, image_path=image_path)
         elif mode == "capture_template":
             out_dir = positional[1] if len(positional) > 1 else "assets/templates"
-            res = run_region_or_template_capture(save_dir=out_dir)
+            res = run_region_or_template_capture(save_dir=out_dir, image_path=image_path)
         elif mode == "pick_txt":
             init_dir = positional[1] if len(positional) > 1 else None
             res = run_pick_txt_file(initial_dir=init_dir)

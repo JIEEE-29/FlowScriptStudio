@@ -262,6 +262,82 @@ def test_while_and_break_loop() -> None:
         print("[PASS] loop_while (while True) + break_loop verified in compiler & runtime -> WHILE=4")
 
 
+def test_remote_agent_and_multi_runner() -> None:
+    import socket
+    import threading
+    from agent.remote_agent import create_server
+    from core.remote_driver import RemoteDriver
+
+    # Pick ephemeral port for real FlowAgent server
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    srv = create_server("127.0.0.1", port, token="secret123")
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        # 1) Wrong token rejected
+        bad = RemoteDriver(f"http://127.0.0.1:{port}", token="wrong")
+        try:
+            bad.ping()
+            raise AssertionError("Expected 401 for wrong token")
+        except RuntimeError as exc:
+            assert "401" in str(exc)
+
+        # 2) Valid token ping + remote process/window/snap
+        drv = RemoteDriver(f"http://127.0.0.1:{port}", token="secret123", name="TestRemotePC")
+        ping = drv.ping()
+        assert ping["ok"] and ping["screen_width"] > 0
+        procs = drv.list_running_processes()
+        assert len(procs) > 0
+        img, lx, ly = drv.capture_screen_bgr((0, 0, 80, 40))
+        assert img.shape[0] == 40 and img.shape[1] == 80 and lx == 0 and ly == 0
+
+        # 3) Run full .json flow via /api/runner/start targeting remote agent + vars injection + controller-side OCR
+        with tempfile.TemporaryDirectory() as tmp:
+            out_txt = str(Path(tmp) / "remote_result.txt")
+            graph = {
+                "name": "remote_e2e",
+                "nodes": [
+                    {"id": "s", "type": "start", "label": "Start", "params": {"delay_before": 0, "fail_safe": False}},
+                    {"id": "p", "type": "check_process", "label": "CheckRemotePy", "params": {"process_name": "python.exe", "match_mode": "exact", "action_if_found": "none", "save_var": "r_pid"}},
+                    {"id": "o", "type": "ocr_screen", "label": "RemoteSnapLocalOCR", "params": {"region": "0,0,80,40", "target_text": "", "click_if_found": False, "save_var": "r_ocr"}},
+                    {"id": "w", "type": "file_rw", "label": "WriteRemote", "params": {"mode": "write", "file_path": out_txt, "content": "REMOTE_OK|{{账号}}|{{r_pid}}"}},
+                ],
+                "edges": [
+                    {"id": "e1", "from": "s", "fromPort": "out", "to": "p", "toPort": "in"},
+                    {"id": "e2", "from": "p", "fromPort": "true", "to": "o", "toPort": "in"},
+                    {"id": "e3", "from": "o", "fromPort": "true", "to": "w", "toPort": "in"},
+                    {"id": "e4", "from": "o", "fromPort": "false", "to": "w", "toPort": "in"},
+                ],
+            }
+            client = app.test_client()
+            resp = client.post("/api/runner/start", json={
+                "graph": graph,
+                "target": {"name": "TestRemotePC", "url": f"http://127.0.0.1:{port}", "token": "secret123"},
+                "vars": {"账号": "flybutter_01"},
+            })
+            assert resp.status_code == 200
+            job_id = resp.get_json()["jobId"]
+
+            final_job = None
+            for _ in range(100):
+                jobs = client.get("/api/runner/jobs").get_json()["jobs"]
+                final_job = next((j for j in jobs if j["id"] == job_id), None)
+                if final_job and final_job["status"] != "running":
+                    break
+                time.sleep(0.1)
+            assert final_job and final_job["status"] == "completed", final_job
+            got = Path(out_txt).read_text(encoding="utf-8").strip()
+            assert got.startswith("REMOTE_OK|flybutter_01|"), f"Unexpected remote output: {got}"
+            print(f"[PASS] Remote FlowAgent + Controller OCR + MultiJobManager + vars injection verified -> {got} (ping={ping['latency_ms']}ms)")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     test_vision_and_system_imports()
     test_compile_demo_flows()
@@ -270,5 +346,6 @@ if __name__ == "__main__":
     test_self_loop_compile()
     test_process_and_external_txt()
     test_while_and_break_loop()
+    test_remote_agent_and_multi_runner()
     test_flask_api_and_live_runtime()
     print("\nALL TESTS PASSED!")

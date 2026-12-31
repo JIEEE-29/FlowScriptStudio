@@ -18,6 +18,12 @@
   - 一键在软件内运行，画布实时高亮执行节点、显示耗时与变量表（`ctx`），全局 **`F10`** 热键随时急停
   - 支持一键导出 `.py` 或通过 PyInstaller 打包为独立 `.exe`
 
+## 局域网双机分工模式（控制机跑脚本 + 被控机零负担）
+
+- **被控机（主力机）**：在 Releases 下载超轻 **`FlowAgent_Win10.zip`** 解压运行 `FlowAgent.exe`（零 OCR、零 OpenCV、平时 ≈0% CPU，默认端口 `19876`，可在 `agent_config.json` 中设置端口与 Token）。
+- **控制机（副机）**：打开 `FlowScriptStudio.exe`，点击顶部右侧的远程主机图标添加被控机 IP（如 `http://192.168.1.50:19876`）并选中。所有流程、OpenCV 找图、限核低占用 OCR 都在控制机运行，支持直接拾取远程画面坐标/裁图/窗口/进程。
+- **多机并发 / FlyButter 对接**：详见 [docs/REMOTE_AGENT_PROTOCOL.md](docs/REMOTE_AGENT_PROTOCOL.md)。
+
 ## 快速启动
 
 ### 方式一：Win10/11 免安装绿色便携版（推荐，无需装 Python）

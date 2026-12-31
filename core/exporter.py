@@ -111,7 +111,7 @@ def build_standalone_exe(graph: dict[str, Any]) -> dict[str, Any]:
     if "rapidocr_onnxruntime" in code_text:
         cmd.extend(["--collect-all", "rapidocr_onnxruntime"])
     if "win32gui" in code_text:
-        cmd.extend(["--hidden-import", "win32gui", "--hidden-import", "win32con", "--hidden-import", "win32api"])
+        cmd.extend(["--hidden-import", "win32gui", "--hidden-import", "win32con", "--hidden-import", "win32api", "--hidden-import", "win32process"])
     if "cv2" in code_text:
         cmd.extend(["--hidden-import", "cv2", "--hidden-import", "numpy", "--hidden-import", "mss"])
     if TEMPLATES_DIR.exists() and any(TEMPLATES_DIR.iterdir()):

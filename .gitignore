@@ -9,6 +9,7 @@ dist/
 exports/*.exe
 exports/*.py
 exports/*.png
+targets.json
 .DS_Store
 Thumbs.db
 *.log

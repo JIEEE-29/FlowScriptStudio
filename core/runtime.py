@@ -18,14 +18,15 @@ class _BreakLoop(Exception):
 
 
 class FlowRuntime:
-    def __init__(self) -> None:
+    def __init__(self, enable_hotkey: bool = True) -> None:
         self._lock = threading.Lock()
         self._running = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._subscribers: list[queue.Queue] = []
         self._hotkey_listener = None
-        self._start_global_hotkey()
+        if enable_hotkey:
+            self._start_global_hotkey()
 
     def _start_global_hotkey(self) -> None:
         try:
@@ -77,14 +78,23 @@ class FlowRuntime:
     def _log(self, message: str, level: str = "info", node_id: str | None = None) -> None:
         self._emit("log", {"message": message, "level": level, "nodeId": node_id})
 
-    def start(self, graph: dict[str, Any]) -> tuple[bool, str]:
+    def start(
+        self,
+        graph: dict[str, Any],
+        driver: Any = None,
+        initial_vars: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
         with self._lock:
             if self._running:
                 return False, "已有流程正在运行，请先停止"
             self._running = True
             self._stop_event.clear()
 
-        self._thread = threading.Thread(target=self._run_worker, args=(graph,), daemon=True)
+        self._thread = threading.Thread(
+            target=self._run_worker,
+            args=(graph, driver, dict(initial_vars or {})),
+            daemon=True,
+        )
         self._thread.start()
         return True, "开始执行"
 
@@ -98,8 +108,10 @@ class FlowRuntime:
     def _stop_check(self) -> bool:
         return self._stop_event.is_set()
 
-    def _run_worker(self, graph: dict[str, Any]) -> None:
-        ctx: dict[str, Any] = {}
+    def _run_worker(self, graph: dict[str, Any], driver: Any = None, initial_vars: dict[str, Any] | None = None) -> None:
+        drv = driver or actions
+        ctx: dict[str, Any] = dict(initial_vars or {})
+        target_label = getattr(driver, "name", None) or "本机"
         nodes = {n["id"]: n for n in graph.get("nodes", [])}
         out_map: dict[str, dict[str, str]] = defaultdict(dict)
         edge_meta: dict[tuple[str, str], dict[str, Any]] = {}
@@ -111,7 +123,9 @@ class FlowRuntime:
                 edge_meta[(src, port)] = e
 
         start_nodes = [n for n in nodes.values() if n.get("type") == "start"]
-        self._emit("run_start", {"flowName": graph.get("name", "未命名流程")})
+        self._emit("run_start", {"flowName": graph.get("name", "未命名流程"), "target": target_label})
+        if ctx:
+            self._emit("vars_update", {"vars": dict(ctx)})
 
         if not start_nodes:
             self._log("未找到「开始」节点，无法启动", level="error")
@@ -119,13 +133,14 @@ class FlowRuntime:
             return
 
         start_node = start_nodes[0]
-        try:
-            import pyautogui
-            pyautogui.FAILSAFE = bool(start_node.get("params", {}).get("fail_safe", True))
-        except Exception:
-            pass
+        if driver is None:
+            try:
+                import pyautogui
+                pyautogui.FAILSAFE = bool(start_node.get("params", {}).get("fail_safe", True))
+            except Exception:
+                pass
 
-        self._log("流程开始执行（随时按 F10 可紧急停止）", level="info")
+        self._log(f"流程开始执行（目标: {target_label}，随时按 F10 可紧急停止）", level="info")
         steps_executed = 0
         max_steps = 100000
         retry_counts: dict[str, int] = {}
@@ -213,7 +228,7 @@ class FlowRuntime:
                         self._emit("node_done", {"nodeId": cur, "ms": elapsed, "branch": "out"})
                         raise _BreakLoop()
 
-                    branch, detail = self._execute_single_node(node, ctx)
+                    branch, detail = self._execute_single_node(node, ctx, drv)
                     elapsed = int((time.perf_counter() - t0) * 1000)
                     if detail:
                         self._log(f"[{title}] {detail}", level="info", node_id=cur)
@@ -269,7 +284,7 @@ class FlowRuntime:
             self._running = False
         self._emit("run_end", {"status": status})
 
-    def _execute_single_node(self, node: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, str]:
+    def _execute_single_node(self, node: dict[str, Any], ctx: dict[str, Any], drv: Any = actions) -> tuple[str, str]:
         ntype = node["type"]
         p = node.get("params", {})
 
@@ -313,7 +328,7 @@ class FlowRuntime:
             if x is None or y is None:
                 raise ValueError("请填写 X 和 Y 坐标")
             dur = actions.parse_number(p.get("duration", 0.2), ctx, 0.2)
-            actions.mouse_move(x, y, dur)
+            drv.mouse_move(x, y, dur)
             return "out", f"移动到 ({x}, {y})"
 
         if ntype == "mouse_click":
@@ -322,7 +337,7 @@ class FlowRuntime:
             btn = p.get("button", "left")
             clicks = int(actions.parse_number(p.get("clicks", 1), ctx, 1))
             dur = actions.parse_number(p.get("duration", 0.12), ctx, 0.12)
-            actions.mouse_click(x, y, btn, clicks, dur)
+            drv.mouse_click(x, y, btn, clicks, dur)
             pos = f"({x}, {y})" if x is not None and y is not None else "当前位置"
             return "out", f"{btn} 点击 {clicks} 次 @ {pos}"
 
@@ -333,26 +348,26 @@ class FlowRuntime:
             ey = actions.parse_int_or_none(p.get("end_y"), ctx)
             if None in (sx, sy, ex, ey):
                 raise ValueError("请填写完整的起点与终点坐标")
-            actions.mouse_drag(sx, sy, ex, ey, p.get("button", "left"), actions.parse_number(p.get("duration", 0.35), ctx, 0.35))
+            drv.mouse_drag(sx, sy, ex, ey, p.get("button", "left"), actions.parse_number(p.get("duration", 0.35), ctx, 0.35))
             return "out", f"拖拽 ({sx},{sy}) -> ({ex},{ey})"
 
         if ntype == "mouse_scroll":
             amt = int(actions.parse_number(p.get("amount", -360), ctx, -360))
             x = actions.parse_int_or_none(p.get("x"), ctx)
             y = actions.parse_int_or_none(p.get("y"), ctx)
-            actions.mouse_scroll(amt, x, y)
+            drv.mouse_scroll(amt, x, y)
             return "out", f"滚轮 {amt}"
 
         if ntype == "key_press":
             keys = actions.render_template(p.get("keys", "enter"), ctx)
             presses = int(actions.parse_number(p.get("presses", 1), ctx, 1))
             interval = actions.parse_number(p.get("interval", 0.05), ctx, 0.05)
-            actions.key_press(keys, presses, interval)
+            drv.key_press(keys, presses, interval)
             return "out", f"按键 {keys} x{presses}"
 
         if ntype == "type_text":
             text = actions.render_template(p.get("text", ""), ctx)
-            actions.type_text(text, p.get("mode", "paste"), bool(p.get("press_enter", False)))
+            drv.type_text(text, p.get("mode", "paste"), bool(p.get("press_enter", False)))
             preview = text if len(text) <= 24 else text[:24] + "..."
             return "out", f"输入文本: {preview}"
 
@@ -361,7 +376,7 @@ class FlowRuntime:
             if not tpl_path:
                 raise ValueError("请先框选或填写模板图片路径")
             region = actions.parse_region(p.get("region", ""), ctx)
-            res = actions.find_image(
+            res = drv.find_image(
                 template_path=tpl_path,
                 confidence=actions.parse_number(p.get("confidence", 0.85), ctx, 0.85),
                 timeout=actions.parse_number(p.get("timeout", 3.0), ctx, 3.0),
@@ -383,7 +398,7 @@ class FlowRuntime:
             y = actions.parse_int_or_none(p.get("y"), ctx)
             if x is None or y is None:
                 raise ValueError("请填写 X 和 Y 坐标")
-            res = actions.check_pixel(
+            res = drv.check_pixel(
                 x, y,
                 actions.render_template(p.get("color", "#FFFFFF"), ctx),
                 int(actions.parse_number(p.get("tolerance", 15), ctx, 15)),
@@ -393,7 +408,7 @@ class FlowRuntime:
         if ntype == "ocr_screen":
             region = actions.parse_region(p.get("region", ""), ctx)
             target = actions.render_template(p.get("target_text", ""), ctx)
-            res = actions.ocr_screen(region, target, bool(p.get("click_if_found", False)))
+            res = drv.ocr_screen(region, target, bool(p.get("click_if_found", False)))
             save_var = (p.get("save_var") or "ocr_text").strip() or "ocr_text"
             ctx[save_var] = res["text"]
             if target:
@@ -408,12 +423,12 @@ class FlowRuntime:
         if ntype == "screenshot":
             region = actions.parse_region(p.get("region", ""), ctx)
             sp = actions.render_template(p.get("save_path", "exports/screen.png"), ctx)
-            out = actions.save_screenshot(sp, region)
+            out = drv.save_screenshot(sp, region)
             return "out", f"已保存截图 -> {out.name}"
 
         if ntype == "check_process":
             pname = actions.render_template(p.get("process_name", ""), ctx)
-            res = actions.check_process(
+            res = drv.check_process(
                 pname,
                 p.get("match_mode", "exact"),
                 p.get("action_if_found", "none"),
@@ -430,29 +445,32 @@ class FlowRuntime:
 
         if ntype == "window_control":
             kw = actions.render_template(p.get("title_keyword", ""), ctx)
-            res = actions.window_control(
+            act = p.get("action", "activate")
+            match_by = p.get("match_by", "title")
+            res = drv.window_control(
                 kw,
-                p.get("action", "activate"),
+                act,
                 actions.parse_int_or_none(p.get("x"), ctx),
                 actions.parse_int_or_none(p.get("y"), ctx),
                 actions.parse_int_or_none(p.get("width"), ctx),
                 actions.parse_int_or_none(p.get("height"), ctx),
+                match_by=match_by,
             )
             if res["found"]:
-                return "true", f"已操作窗口「{res['title']}」({p.get('action', 'activate')})"
-            return "false", f"未找到包含「{kw}」的窗口"
+                return "true", f"窗口「{res['title']}」({act}) 成功"
+            return "false", f"未满足窗口条件「{kw}」({match_by}/{act})"
 
         if ntype == "launch_app":
             t = actions.render_template(p.get("target", ""), ctx)
             a = actions.render_template(p.get("args", ""), ctx)
             w = actions.parse_number(p.get("wait_seconds", 1.0), ctx, 1.0)
-            actions.launch_app(t, a, w, self._stop_check)
+            drv.launch_app(t, a, w, self._stop_check)
             return "out", f"已启动 {t}"
 
         if ntype == "run_command":
             cmd = actions.render_template(p.get("command", ""), ctx)
             timeout = actions.parse_number(p.get("timeout", 15), ctx, 15)
-            res = actions.run_command(cmd, timeout)
+            res = drv.run_command(cmd, timeout)
             vn = (p.get("save_var") or "cmd_out").strip() or "cmd_out"
             ctx[vn] = res["output"]
             return "out", f"命令退出码 {res['returncode']}"
@@ -462,7 +480,7 @@ class FlowRuntime:
             pmode = p.get("parse_mode", "whole")
             lidx = int(actions.parse_number(p.get("line_index", 1), ctx, 1))
             strip_ws = bool(p.get("strip_whitespace", True))
-            res = actions.read_external_txt(fp, pmode, lidx, strip_ws)
+            res = drv.read_external_txt(fp, pmode, lidx, strip_ws)
             if not res["ok"]:
                 return "false", res.get("error", f"读取外部 TXT 失败: {fp}")
             if pmode == "kv":
@@ -481,9 +499,9 @@ class FlowRuntime:
             mode = p.get("mode", "read")
             if mode == "write":
                 txt = actions.render_template(p.get("text", ""), ctx)
-                actions.clipboard_op("write", txt)
+                drv.clipboard_op("write", txt)
                 return "out", f"已写入剪贴板 ({len(txt)} 字符)"
-            val = actions.clipboard_op("read")
+            val = drv.clipboard_op("read")
             vn = (p.get("var_name") or "clip_text").strip() or "clip_text"
             ctx[vn] = val
             return "out", f"已读取剪贴板 -> {vn} ({len(val)} 字符)"
@@ -492,7 +510,7 @@ class FlowRuntime:
             mode = p.get("mode", "append")
             fp = actions.render_template(p.get("file_path", "exports/output.txt"), ctx)
             content = actions.render_template(p.get("content", ""), ctx)
-            res = actions.file_rw(mode, fp, content)
+            res = drv.file_rw(mode, fp, content)
             if mode == "read":
                 vn = (p.get("var_name") or "file_text").strip() or "file_text"
                 ctx[vn] = res
@@ -500,3 +518,99 @@ class FlowRuntime:
             return "out", f"已{'覆盖' if mode == 'write' else '追加'}写入 {fp}"
 
         raise ValueError(f"未知节点类型: {ntype}")
+
+
+class MultiJobManager:
+    """Runs multiple concurrent flows targeting different LAN PCs (for controller PC / FlyButter API)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._counter = 0
+
+    def start_job(
+        self,
+        graph: dict[str, Any],
+        driver: Any = None,
+        initial_vars: dict[str, Any] | None = None,
+    ) -> str:
+        with self._lock:
+            self._counter += 1
+            job_id = f"job_{int(time.time())}_{self._counter}"
+            rt = FlowRuntime(enable_hotkey=False)
+            job: dict[str, Any] = {
+                "id": job_id,
+                "flowName": graph.get("name", "未命名流程"),
+                "target": getattr(driver, "name", None) or "本机",
+                "targetUrl": getattr(driver, "url", ""),
+                "status": "running",
+                "startedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "endedAt": "",
+                "logs": [],
+                "vars": dict(initial_vars or {}),
+                "runtime": rt,
+            }
+            self._jobs[job_id] = job
+            # Keep history bounded
+            if len(self._jobs) > 60:
+                oldest_done = [k for k, v in self._jobs.items() if v["status"] != "running"]
+                for k in oldest_done[:20]:
+                    self._jobs.pop(k, None)
+
+        q = rt.subscribe()
+
+        def collector() -> None:
+            try:
+                while True:
+                    try:
+                        ev = q.get(timeout=0.5)
+                    except queue.Empty:
+                        if not rt.is_running():
+                            break
+                        continue
+                    etype = ev.get("type")
+                    with self._lock:
+                        if etype == "log":
+                            job["logs"].append({"time": ev.get("time"), "level": ev.get("level"), "message": ev.get("message")})
+                            if len(job["logs"]) > 200:
+                                job["logs"] = job["logs"][-200:]
+                        elif etype == "vars_update":
+                            job["vars"] = dict(ev.get("vars") or {})
+                        elif etype == "run_end":
+                            job["status"] = ev.get("status", "completed")
+                            job["endedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            break
+            finally:
+                rt.unsubscribe(q)
+                with self._lock:
+                    if job["status"] == "running":
+                        job["status"] = "completed"
+                        job["endedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        threading.Thread(target=collector, daemon=True).start()
+        rt.start(graph, driver=driver, initial_vars=initial_vars)
+        return job_id
+
+    def stop_job(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+        if not job:
+            return False
+        return job["runtime"].stop("通过远程控制 API 停止任务")
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items = []
+            for job in reversed(list(self._jobs.values())):
+                items.append({
+                    "id": job["id"],
+                    "flowName": job["flowName"],
+                    "target": job["target"],
+                    "targetUrl": job["targetUrl"],
+                    "status": job["status"],
+                    "startedAt": job["startedAt"],
+                    "endedAt": job["endedAt"],
+                    "logs": job["logs"][-50:],
+                    "vars": job["vars"],
+                })
+            return items

@@ -48,6 +48,15 @@
           <button id="btnExportExe" class="btn btn-secondary" title="使用 PyInstaller 打包为独立 .exe">打包 .exe</button>
         </div>
 
+        <div class="divider-v"></div>
+
+        <div class="target-selector">
+          <select id="targetSelect" class="select-compact select-target" title="选择流程运行目标（本机或局域网远程电脑）">
+            <option value="">本机执行</option>
+          </select>
+          <button id="btnManageTargets" class="btn btn-icon" title="管理远程被控电脑（FlowAgent / FlyLan）"></button>
+        </div>
+
         <button id="btnRunToggle" class="btn btn-run" title="运行当前流程 (F5) · 急停 (F10)">
           <span id="runBtnIcon"></span>
           <span id="runBtnText">运行 (F5)</span>
@@ -176,6 +185,29 @@
       <input id="dialogSearchInput" type="text" class="ctx-search" placeholder="输入关键词快速筛选..." autocomplete="off" />
     </div>
     <div id="windowDialogList" class="dialog-list"></div>
+  </dialog>
+
+  <!-- Remote Targets Manager Dialog -->
+  <dialog id="targetDialog" class="studio-dialog studio-dialog-wide">
+    <div class="dialog-header">
+      <h3>局域网远程被控电脑（零 OCR 极轻执行）</h3>
+      <button id="btnCloseTargetDialog" class="btn btn-xs btn-ghost">关闭</button>
+    </div>
+    <div class="target-dialog-body">
+      <div id="targetList" class="dialog-list" style="max-height:220px;padding:0 0 10px;"></div>
+      <div class="target-form">
+        <div class="target-form-title">添加被控机</div>
+        <div class="target-form-grid">
+          <input id="inpTargetName" type="text" class="field-input" placeholder="主机名称（如 1号主力机）" />
+          <input id="inpTargetUrl" type="text" class="field-input" placeholder="地址（如 http://192.168.1.50:19876）" />
+          <input id="inpTargetToken" type="text" class="field-input" placeholder="Token 密钥（无则留空）" />
+        </div>
+        <div class="target-form-actions">
+          <span class="target-hint">被控电脑运行 FlowAgent.exe（平时 ≈0% CPU），控制机集中跑流程与 OCR。</span>
+          <button id="btnAddTarget" type="button" class="btn btn-run" style="height:29px;padding:0 12px;">保存并测试</button>
+        </div>
+      </div>
+    </div>
   </dialog>
 
   <script src="/icons.js"></script>

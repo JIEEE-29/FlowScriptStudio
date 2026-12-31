@@ -7,6 +7,7 @@ import os
 import random
 import re
 import subprocess
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -29,6 +30,8 @@ ensure_dpi_aware()
 
 BASE_DIR = APP_DIR
 _OCR_ENGINE = None
+_OCR_INIT_LOCK = threading.Lock()
+_OCR_SEM = threading.Semaphore(1)
 
 
 class StopRequested(Exception):
@@ -272,6 +275,9 @@ def find_image(
     offset_x: int = 0,
     offset_y: int = 0,
     stop_check: Callable[[], bool] | None = None,
+    grab_fn: Callable | None = None,
+    click_fn: Callable | None = None,
+    move_fn: Callable | None = None,
 ) -> dict[str, Any]:
     import cv2
     import numpy as np
@@ -285,11 +291,15 @@ def find_image(
         raise RuntimeError(f"无法读取模板图片: {tpl_file}")
     th, tw = tpl.shape[:2]
 
+    _grab = grab_fn or capture_screen_bgr
+    _click = click_fn or mouse_click
+    _move = move_fn or mouse_move
+
     deadline = time.perf_counter() + max(0.0, float(timeout))
     best_score = 0.0
     while True:
         check_stop(stop_check)
-        screen, ox, oy = capture_screen_bgr(region)
+        screen, ox, oy = _grab(region)
         if screen.shape[0] >= th and screen.shape[1] >= tw:
             res = cv2.matchTemplate(screen, tpl, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
@@ -298,13 +308,13 @@ def find_image(
                 cx = ox + int(max_loc[0]) + tw // 2 + int(offset_x)
                 cy = oy + int(max_loc[1]) + th // 2 + int(offset_y)
                 if click_action == "left":
-                    mouse_click(cx, cy, button="left", clicks=1)
+                    _click(cx, cy, button="left", clicks=1)
                 elif click_action == "double":
-                    mouse_click(cx, cy, button="left", clicks=2)
+                    _click(cx, cy, button="left", clicks=2)
                 elif click_action == "right":
-                    mouse_click(cx, cy, button="right", clicks=1)
+                    _click(cx, cy, button="right", clicks=1)
                 elif click_action == "move":
-                    mouse_move(cx, cy, duration=0.12)
+                    _move(cx, cy, duration=0.12)
                 return {"found": True, "x": cx, "y": cy, "score": round(best_score, 4)}
         if time.perf_counter() >= deadline:
             return {"found": False, "x": 0, "y": 0, "score": round(best_score, 4)}
@@ -335,8 +345,11 @@ def check_pixel(x: int, y: int, target_hex: str, tolerance: int = 15) -> dict[st
 def _get_ocr_engine():
     global _OCR_ENGINE
     if _OCR_ENGINE is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _OCR_ENGINE = RapidOCR()
+        with _OCR_INIT_LOCK:
+            if _OCR_ENGINE is None:
+                from rapidocr_onnxruntime import RapidOCR
+                # Cap CPU threads and disable rotation classifier for fast, low-CPU desktop OCR
+                _OCR_ENGINE = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1, use_cls=False)
     return _OCR_ENGINE
 
 
@@ -344,10 +357,16 @@ def ocr_screen(
     region: tuple[int, int, int, int] | None = None,
     target_text: str = "",
     click_if_found: bool = False,
+    grab_fn: Callable | None = None,
+    click_fn: Callable | None = None,
 ) -> dict[str, Any]:
-    engine = _get_ocr_engine()
-    img, ox, oy = capture_screen_bgr(region)
-    result, _ = engine(img)
+    _grab = grab_fn or capture_screen_bgr
+    _click = click_fn or mouse_click
+
+    img, ox, oy = _grab(region)
+    with _OCR_SEM:
+        engine = _get_ocr_engine()
+        result, _ = engine(img)
     lines: list[str] = []
     matched_box = None
 
@@ -367,7 +386,7 @@ def ocr_screen(
         if matched_box:
             cx, cy, txt, score = matched_box
             if click_if_found:
-                mouse_click(cx, cy, button="left", clicks=1)
+                _click(cx, cy, button="left", clicks=1)
             return {"found": True, "text": full_text, "matched_text": txt, "x": cx, "y": cy}
         return {"found": False, "text": full_text, "matched_text": "", "x": 0, "y": 0}
 
@@ -509,6 +528,12 @@ def read_external_txt(
 
 def list_open_windows() -> list[dict[str, Any]]:
     import win32gui
+    import win32process
+
+    pid_name: dict[int, str] = {}
+    for proc in list_running_processes():
+        for pid in proc["pids"]:
+            pid_name[pid] = proc["name"]
 
     windows: list[dict[str, Any]] = []
 
@@ -520,9 +545,15 @@ def list_open_windows() -> list[dict[str, Any]]:
                 w = rect[2] - rect[0]
                 h = rect[3] - rect[1]
                 if w > 0 and h > 0:
+                    try:
+                        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    except Exception:
+                        pid = 0
                     windows.append({
                         "hwnd": hwnd,
                         "title": title,
+                        "pid": pid,
+                        "process_name": pid_name.get(pid, ""),
                         "x": rect[0],
                         "y": rect[1],
                         "width": w,
@@ -540,6 +571,7 @@ def window_control(
     y: int | None = None,
     width: int | None = None,
     height: int | None = None,
+    match_by: str = "title",
 ) -> dict[str, Any]:
     import win32con
     import win32gui
@@ -548,10 +580,16 @@ def window_control(
     if not kw:
         return {"found": False, "title": ""}
 
+    kw_exe = kw if kw.endswith(".exe") else f"{kw}.exe"
     target_hwnd = None
     target_title = ""
     for w in list_open_windows():
-        if kw in w["title"].lower():
+        if match_by == "process":
+            pname = (w.get("process_name") or "").lower()
+            hit = bool(pname) and (pname == kw or pname == kw_exe or kw in pname)
+        else:
+            hit = kw in w["title"].lower()
+        if hit:
             target_hwnd = w["hwnd"]
             target_title = w["title"]
             break
@@ -559,18 +597,36 @@ def window_control(
     if target_hwnd is None:
         return {"found": False, "title": ""}
 
-    if action == "activate":
+    if action == "is_foreground":
+        fg = win32gui.GetForegroundWindow()
+        is_fg = (fg == target_hwnd)
+        return {"found": is_fg, "title": target_title, "hwnd": target_hwnd, "is_foreground": is_fg}
+
+    if action in ("activate", "topmost"):
         if win32gui.IsIconic(target_hwnd):
             win32gui.ShowWindow(target_hwnd, win32con.SW_RESTORE)
         else:
             win32gui.ShowWindow(target_hwnd, win32con.SW_SHOW)
         try:
-            # Alt keypress trick bypasses Windows foreground lock restriction safely
             ctypes.windll.user32.keybd_event(0x12, 0, 0, 0)
             ctypes.windll.user32.keybd_event(0x12, 0, 2, 0)
             win32gui.SetForegroundWindow(target_hwnd)
         except Exception:
             win32gui.BringWindowToTop(target_hwnd)
+        if action == "topmost":
+            win32gui.SetWindowPos(
+                target_hwnd,
+                win32con.HWND_TOPMOST,
+                0, 0, 0, 0,
+                win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW,
+            )
+    elif action == "untopmost":
+        win32gui.SetWindowPos(
+            target_hwnd,
+            win32con.HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            win32con.SWP_NOMOVE | win32con.SWP_NOSIZE,
+        )
     elif action == "maximize":
         win32gui.ShowWindow(target_hwnd, win32con.SW_MAXIMIZE)
     elif action == "minimize":

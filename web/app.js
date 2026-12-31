@@ -25,12 +25,17 @@
     historyIndex: -1,
     activeTab: "inspector",
     ctxWorldPos: { x: 200, y: 200 },
+    targets: [],
+    selectedTargetId: "",
   };
 
   // DOM refs
   const $ = (id) => document.getElementById(id);
   const elFlowSelect = $("flowListSelect");
   const elFlowName = $("flowNameInput");
+  const elTargetSelect = $("targetSelect");
+  const elTargetDialog = $("targetDialog");
+  const elTargetList = $("targetList");
   const elPaletteSearch = $("paletteSearch");
   const elPaletteList = $("paletteList");
   const elStage = $("canvasStage");
@@ -149,6 +154,7 @@
   // ---------- Init & Boot ----------
   function initStaticIcons() {
     $("paletteSearchIcon").innerHTML = FlowIcons.get("search", 13);
+    $("btnManageTargets").innerHTML = FlowIcons.get("server", 14);
     elUndo.innerHTML = FlowIcons.get("undo", 14);
     elRedo.innerHTML = FlowIcons.get("redo", 14);
     updateRunButtonUI();
@@ -164,6 +170,7 @@
     }
 
     renderPalette();
+    await refreshTargets();
     await refreshFlowList();
 
     if (state.flows.length > 0) {
@@ -174,6 +181,84 @@
 
     connectEvents();
     bindEvents();
+  }
+
+  async function refreshTargets() {
+    try {
+      const res = await api("/api/targets");
+      state.targets = res.targets || [];
+    } catch (_) {
+      state.targets = [];
+    }
+    const prev = state.selectedTargetId;
+    elTargetSelect.innerHTML =
+      '<option value="">本机执行</option>' +
+      state.targets.map((t) => `<option value="${escHtml(t.id)}">远程: ${escHtml(t.name)}</option>`).join("");
+    if (prev && state.targets.some((t) => t.id === prev)) {
+      elTargetSelect.value = prev;
+    } else {
+      state.selectedTargetId = "";
+      elTargetSelect.value = "";
+    }
+    elTargetSelect.classList.toggle("is-remote", Boolean(state.selectedTargetId));
+    renderTargetManagerList();
+  }
+
+  function renderTargetManagerList() {
+    if (!state.targets.length) {
+      elTargetList.innerHTML = '<div style="padding:12px;color:var(--text-muted);font-size:12px;">尚未添加远程被控电脑，在下方填入局域网 IP 添加。</div>';
+      return;
+    }
+    elTargetList.innerHTML = state.targets
+      .map(
+        (t) => `
+      <div class="target-row">
+        <div class="target-row-info">
+          <div class="target-row-name">${escHtml(t.name)}</div>
+          <div class="target-row-url">${escHtml(t.url)}${t.token ? " · 已设 Token" : ""}</div>
+        </div>
+        <div class="target-row-actions">
+          <button type="button" class="btn btn-xs btn-secondary" data-ping-id="${escHtml(t.id)}">测速</button>
+          <button type="button" class="btn btn-xs btn-ghost" data-use-id="${escHtml(t.id)}">选用</button>
+          <button type="button" class="btn btn-xs btn-danger-ghost" data-del-id="${escHtml(t.id)}">删除</button>
+        </div>
+      </div>`
+      )
+      .join("");
+
+    elTargetList.querySelectorAll("[data-ping-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "...";
+        const res = await api("/api/targets/ping", { method: "POST", body: JSON.stringify({ id: btn.dataset.pingId }) });
+        btn.disabled = false;
+        btn.textContent = "测速";
+        if (res.ok) {
+          toast(`连通正常 · ${res.hostname} (${res.screen_width}×${res.screen_height}) · ${res.latency_ms}ms`, "ok");
+        } else {
+          toast(res.error || "连接失败", "err");
+        }
+      });
+    });
+
+    elTargetList.querySelectorAll("[data-use-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedTargetId = btn.dataset.useId;
+        elTargetSelect.value = state.selectedTargetId;
+        elTargetSelect.classList.add("is-remote");
+        elTargetDialog.close();
+        updateRunButtonUI();
+        toast("已切换为远程目标执行模式", "ok");
+      });
+    });
+
+    elTargetList.querySelectorAll("[data-del-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/targets/${encodeURIComponent(btn.dataset.delId)}`, { method: "DELETE" });
+        await refreshTargets();
+        updateRunButtonUI();
+      });
+    });
   }
 
   async function refreshFlowList() {
@@ -456,8 +541,19 @@
       case "check_process":
         return `${p.action_if_found === "kill" ? "检测并结束" : "检测进程"} ${p.process_name || "未填进程"}`;
       case "window_control": {
-        const aMap = { activate: "激活", maximize: "最大化", minimize: "最小化", restore: "还原", move_resize: "调整位置", close: "关闭" };
-        return `${aMap[p.action] || "操作"}「${p.title_keyword || "未填窗口"}」`;
+        const aMap = {
+          activate: "激活置顶",
+          topmost: "始终置顶",
+          untopmost: "取消置顶",
+          is_foreground: "检测最前",
+          maximize: "最大化",
+          minimize: "最小化",
+          restore: "还原",
+          move_resize: "调整位置",
+          close: "关闭",
+        };
+        const tag = p.match_by === "process" ? "[进程] " : "";
+        return `${aMap[p.action] || "操作"} ${tag}「${p.title_keyword || "未填目标"}」`;
       }
       case "launch_app":
         return p.target || "未设置路径";
@@ -861,6 +957,7 @@
               const iconMap = {
                 pick_window: "app-window",
                 pick_process: "cpu",
+                pick_process_for_win: "cpu",
                 pick_txt_file: "folder-open",
                 open_txt_file: "file-text",
               };
@@ -1055,25 +1152,32 @@
   }
 
   async function handleNodeTool(node, action) {
+    const tq = state.selectedTargetId ? `?targetId=${encodeURIComponent(state.selectedTargetId)}` : "";
+
     if (action === "pick_window") {
-      const res = await api("/api/windows");
+      const res = await api(`/api/windows${tq}`);
       if (!res.ok) {
         toast(res.error || "获取窗口列表失败", "err");
         return;
       }
-      const items = (res.windows || []).map((w) => ({ label: w.title, value: w.title, meta: `${w.width}×${w.height}` }));
-      openSearchableDialog("选择当前打开的 Windows 窗口", items, (picked) => {
+      const items = (res.windows || []).map((w) => ({
+        label: w.process_name ? `${w.title}  [${w.process_name}]` : w.title,
+        value: w.title,
+        meta: `${w.width}×${w.height}`,
+      }));
+      openSearchableDialog(state.selectedTargetId ? "选择远程电脑打开的窗口" : "选择当前打开的 Windows 窗口", items, (picked) => {
+        node.params.match_by = "title";
         node.params.title_keyword = picked.value;
         pushHistory();
         renderAll();
         scheduleCompile();
-        toast(`已选中窗口「${picked.label}」`, "ok");
+        toast(`已选中窗口「${picked.value}」`, "ok");
       });
       return;
     }
 
-    if (action === "pick_process") {
-      const res = await api("/api/processes");
+    if (action === "pick_process" || action === "pick_process_for_win") {
+      const res = await api(`/api/processes${tq}`);
       if (!res.ok) {
         toast(res.error || "获取进程列表失败", "err");
         return;
@@ -1083,8 +1187,13 @@
         value: p.name,
         meta: p.count > 1 ? `${p.count} 个实例` : `PID ${p.pids[0]}`,
       }));
-      openSearchableDialog("选择当前运行中的进程", items, (picked) => {
-        node.params.process_name = picked.value;
+      openSearchableDialog(state.selectedTargetId ? "选择远程电脑运行中的进程" : "选择当前运行中的进程", items, (picked) => {
+        if (action === "pick_process_for_win") {
+          node.params.match_by = "process";
+          node.params.title_keyword = picked.value;
+        } else {
+          node.params.process_name = picked.value;
+        }
         pushHistory();
         renderAll();
         scheduleCompile();
@@ -1134,8 +1243,11 @@
     const mode = modeMap[action];
     if (!mode) return;
 
-    toast("窗口将暂时最小化，请在屏幕上直接拾取（ESC 取消）");
-    const res = await api(`/api/screen/${mode}`, { method: "POST" });
+    toast(state.selectedTargetId ? "正在获取远程电脑画面进行拾取（ESC 取消）..." : "窗口将暂时最小化，请在屏幕上直接拾取（ESC 取消）");
+    const res = await api(`/api/screen/${mode}`, {
+      method: "POST",
+      body: JSON.stringify({ targetId: state.selectedTargetId || "" }),
+    });
     if (!res.ok || res.cancelled) {
       if (res.error) toast(`拾取失败: ${res.error}`, "err");
       return;
@@ -1246,18 +1358,22 @@
 
   // ---------- Runtime & SSE ----------
   function updateRunButtonUI() {
+    const remoteTarget = state.targets.find((t) => t.id === state.selectedTargetId);
+    const targetTag = remoteTarget ? `远程: ${remoteTarget.name}` : "本机";
     if (state.running) {
       elRunBtn.classList.add("is-running");
       elRunIcon.innerHTML = FlowIcons.get("square", 13);
       elRunText.textContent = "停止 (F10)";
       elStatusDot.className = "status-dot running";
-      elStatusText.textContent = "流程运行中 · 按 F10 随时急停";
+      elStatusText.textContent = `运行中 (${targetTag}) · 按 F10 随时急停`;
     } else {
       elRunBtn.classList.remove("is-running");
       elRunIcon.innerHTML = FlowIcons.get("play", 13);
       elRunText.textContent = "运行 (F5)";
       elStatusDot.className = "status-dot";
-      elStatusText.textContent = "就绪 · 右键画布快速添加节点";
+      elStatusText.textContent = remoteTarget
+        ? `远程目标: ${remoteTarget.name} · 视觉计算在本机`
+        : "就绪 · 右键画布快速添加节点";
     }
   }
 
@@ -1273,7 +1389,7 @@
     state.graph.name = elFlowName.value.trim() || "未命名流程";
     const res = await api("/api/run", {
       method: "POST",
-      body: JSON.stringify(state.graph),
+      body: JSON.stringify({ graph: state.graph, targetId: state.selectedTargetId || "" }),
     });
     if (!res.ok) {
       toast(res.message || "无法启动流程", "err");
@@ -1476,6 +1592,44 @@
       elConsoleList.innerHTML = "";
     });
     $("btnCloseWinDialog").addEventListener("click", () => elWinDialog.close());
+
+    // Remote target selector & manager
+    elTargetSelect.addEventListener("change", () => {
+      state.selectedTargetId = elTargetSelect.value;
+      elTargetSelect.classList.toggle("is-remote", Boolean(state.selectedTargetId));
+      updateRunButtonUI();
+    });
+    $("btnManageTargets").addEventListener("click", () => {
+      renderTargetManagerList();
+      elTargetDialog.showModal();
+    });
+    $("btnCloseTargetDialog").addEventListener("click", () => elTargetDialog.close());
+    $("btnAddTarget").addEventListener("click", async () => {
+      const name = $("inpTargetName").value.trim();
+      const url = $("inpTargetUrl").value.trim();
+      const token = $("inpTargetToken").value.trim();
+      if (!url) {
+        toast("请填写远程主机地址，如 http://192.168.1.50:19876", "err");
+        return;
+      }
+      const saved = await api("/api/targets", { method: "POST", body: JSON.stringify({ name, url, token }) });
+      if (!saved.ok) {
+        toast(saved.error || "保存失败", "err");
+        return;
+      }
+      $("inpTargetName").value = "";
+      $("inpTargetUrl").value = "";
+      $("inpTargetToken").value = "";
+      state.selectedTargetId = saved.target.id;
+      await refreshTargets();
+      updateRunButtonUI();
+      const ping = await api("/api/targets/ping", { method: "POST", body: JSON.stringify({ id: saved.target.id }) });
+      if (ping.ok) {
+        toast(`已添加并连接成功 · ${ping.hostname} (${ping.latency_ms}ms)`, "ok");
+      } else {
+        toast(`已保存主机，但暂未连上：${ping.error || "请检查被控端 FlowAgent 是否运行"}`, "err");
+      }
+    });
 
     // Tabs
     document.querySelectorAll(".panel-tab").forEach((btn) => {
